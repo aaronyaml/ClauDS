@@ -1,0 +1,13 @@
+build/
+*.elf
+*.smdh
+*.3dsx
+*.map
+__pycache__/
+config.txt
+.DS_Store
+*.cia
+_to_delete/
+Homebrew Launcher version/
+SD card/
+._*

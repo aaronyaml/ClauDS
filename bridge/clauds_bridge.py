@@ -1,0 +1,1531 @@
+#!/usr/bin/env python3
+"""ClauDS bridge: lets the ClauDS app on a 3DS/2DS drive Claude Code on this machine.
+
+  python3 clauds_bridge.py                 run the bridge (type p and Enter in it to pair a console)
+  python3 clauds_bridge.py add <folder>    share a project folder with the Code tab
+  python3 clauds_bridge.py remove <name>   stop sharing it
+  python3 clauds_bridge.py sync on|off     show this computer's other Claude Code sessions on the console
+  python3 clauds_bridge.py import <file>   bring in chats from a claude.ai data export (.zip or conversations.json)
+  python3 clauds_bridge.py devices         list paired consoles
+  python3 clauds_bridge.py forget <number> unpair one
+  python3 clauds_bridge.py address <host:port>  add an address the console can use away from home
+  python3 clauds_bridge.py sd [path]       copy the app to an inserted SD card, already paired
+  python3 clauds_bridge.py config          write a paired config.txt to copy over yourself
+
+Only the standard library is required. Pillow (images) and faster-whisper (voice) are optional.
+Uses whatever login Claude Code already has. Each person should run their own bridge.
+"""
+import array, asyncio, contextlib, base64, hashlib, hmac, io, ipaddress, json, os, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, wave, zipfile
+
+VERSION = "0.1.3"
+HOME = os.path.expanduser(os.environ.get("CLAUDS_HOME", "~/.clauds"))
+MAX_FRAME = 12 << 20
+IMG_W, IMG_H = 384, 210
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+# ---------------------------------------------------------------- settings
+class Config:
+    """Settings in ~/.clauds/config.json. Every change re-reads the file first, so the commands work while the bridge runs."""
+    DEFAULTS = {"port": 4747, "projects": {}, "addresses": [], "devices": [], "sync": False, "whisper_model": "base.en", "voice": ""}
+
+    def __init__(self):
+        os.makedirs(HOME, exist_ok=True)
+        os.chmod(HOME, 0o700)
+        self.path = os.path.join(HOME, "config.json")
+        self.env_key = os.environ.get("CLAUDS_KEY", "").strip().lower()
+        if self.env_key and not re.fullmatch(r"[0-9a-f]{64}", self.env_key):
+            sys.exit("CLAUDS_KEY must be 64 hex digits, for example from: openssl rand -hex 32")
+        self.load()
+
+    def load(self):
+        self.d = json.loads(json.dumps(self.DEFAULTS))
+        if os.path.exists(self.path):
+            with open(self.path) as f:
+                self.d.update(json.load(f))
+        if os.environ.get("PORT"):
+            self.d["port"] = int(os.environ["PORT"])
+
+    @contextlib.contextmanager
+    def change(self):
+        self.load()
+        yield self.d
+        fd = os.open(self.path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.d, f, indent=2)
+        os.replace(self.path + ".new", self.path)
+
+    def keys(self):
+        self.load()
+        ks = [bytes.fromhex(d["key"]) for d in self.d["devices"]] + ([bytes.fromhex(self.env_key)] if self.env_key else [])
+        return {hashlib.sha256(b"id" + k).digest()[:8]: k for k in ks}
+
+    def add_device(self, key, name):
+        with self.change() as d:
+            d["devices"].append({"key": key.hex(), "name": name, "added": time.strftime("%Y-%m-%d %H:%M")})
+
+    def console_config(self):
+        key = self.env_key
+        if not key:
+            key = secrets.token_hex(32)
+            self.add_device(bytes.fromhex(key), "Set up by SD card")
+        hosts = ["%s:%d" % (ip, self.d["port"]) for ip in [lan_ip()] if ip] + list(self.d["addresses"])
+        return "key=%s\n" % key + "".join("host=%s\n" % h for h in hosts[:4])
+
+
+def lan_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 9))  # sends nothing; just picks the outgoing interface
+        ip = s.getsockname()[0]
+        return None if ip.startswith("127.") else ip
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+# ---------------------------------------------------------------- encrypted link (docs/PROTOCOL.md)
+def mac(key, *parts):
+    return hmac.new(key, b"".join(parts), hashlib.sha256).digest()
+
+
+class Channel:
+    def __init__(self, key):
+        self.enc = hmac.new(mac(key, b"enc"), None, hashlib.sha256)
+        self.mac = hmac.new(mac(key, b"mac"), None, hashlib.sha256)
+        self.seq = 0
+
+    def xor(self, data):
+        seq, out, base = struct.pack(">Q", self.seq), [], self.enc
+        for i in range((len(data) + 31) // 32):
+            h = base.copy()
+            h.update(seq + struct.pack(">I", i))
+            out.append(h.digest())
+        ks = b"".join(out)[:len(data)]
+        return (int.from_bytes(data, "big") ^ int.from_bytes(ks, "big")).to_bytes(len(data), "big")
+
+    def tag(self, ct):
+        h = self.mac.copy()
+        h.update(struct.pack(">QI", self.seq, len(ct)))
+        h.update(ct)
+        return h.digest()[:16]
+
+
+P25519 = 2 ** 255 - 19
+
+
+def x25519(scalar, point):
+    """RFC 7748. Only used once per pairing, so a plain-Python ladder is fine."""
+    k = int.from_bytes(scalar, "little") & ~7 & (2 ** 255 - 1) | 2 ** 254
+    u = int.from_bytes(point, "little") & (2 ** 255 - 1)
+    x2, z2, x3, z3, swap = 1, 0, u, 1, 0
+    for t in range(254, -1, -1):
+        b = k >> t & 1
+        if swap ^ b:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = b
+        a, c = x2 + z2, x2 - z2
+        aa, bb = a * a % P25519, c * c % P25519
+        e, da, cb = aa - bb, (x3 - z3) * a % P25519, (x3 + z3) * c % P25519
+        x3, z3 = (da + cb) ** 2 % P25519, u * (da - cb) ** 2 % P25519
+        x2, z2 = aa * bb % P25519, e * (aa + 121665 * e) % P25519
+    if swap:
+        x2, z2 = x3, z3
+    return (x2 * pow(z2, P25519 - 2, P25519) % P25519).to_bytes(32, "little")
+
+
+class Link:
+    """One authenticated console connection."""
+
+    def __init__(self, r, w):
+        self.r, self.w = r, w
+
+    async def handshake(self, keys):
+        hello = await self.r.readexactly(24)
+        cn, sn, key = hello[:16], secrets.token_bytes(16), keys.get(hello[16:])
+        if not key:
+            raise ValueError("this console isn't paired")
+        self.w.write(sn + mac(key, b"srv", cn, sn))
+        await self.w.drain()
+        if not hmac.compare_digest(await self.r.readexactly(32), mac(key, b"cli", cn, sn)):
+            raise ValueError("wrong key")
+        self.rx, self.tx = Channel(mac(key, b"c2s", cn, sn)), Channel(mac(key, b"s2c", cn, sn))
+        self.key = key
+
+    async def recv(self):
+        n = struct.unpack(">I", await self.r.readexactly(4))[0]
+        if not 0 < n <= MAX_FRAME:
+            raise ValueError("bad frame")
+        body = await self.r.readexactly(n + 16)
+        if not hmac.compare_digest(self.rx.tag(body[:n]), body[n:]):
+            raise ValueError("bad tag")
+        pt = self.rx.xor(body[:n])
+        self.rx.seq += 1
+        return chr(pt[0]), pt[1:]
+
+    def send(self, typ, *fields, raw=None):
+        body = b"\0".join(f if isinstance(f, bytes) else str(f).replace("\0", "").encode("utf-8", "replace") for f in fields)
+        if raw is not None:
+            body = (body + b"\0" if fields else b"") + raw
+        ct = self.tx.xor(typ.encode() + body)
+        self.w.write(struct.pack(">I", len(ct)) + ct + self.tx.tag(ct))
+        self.tx.seq += 1
+
+
+# ---------------------------------------------------------------- voice
+class Voice:
+    def __init__(self, cfg):
+        self.cfg, self.model, self.stt, self.tts = cfg, None, None, None
+        fake = os.environ.get("CLAUDS_FAKE_STT")
+        if fake is not None:
+            self.stt = "fake"
+        else:
+            try:
+                import faster_whisper  # noqa: F401
+                self.stt = "faster-whisper"
+            except Exception:
+                if shutil.which("whisper-cli") and cfg.d.get("whisper_cpp_model"):
+                    self.stt = "whisper-cli"
+        if sys.platform == "darwin" and shutil.which("say"):
+            self.tts = "say"
+        elif shutil.which("piper") and cfg.d.get("piper_model"):
+            self.tts = "piper"
+        elif shutil.which("espeak-ng"):
+            self.tts = "espeak-ng"
+
+    def warm(self):
+        if self.stt == "faster-whisper" and not self.model:
+            from faster_whisper import WhisperModel
+            self.model = WhisperModel(self.cfg.d["whisper_model"], device="cpu", compute_type="int8")
+
+    def transcribe(self, pcm):
+        a = array.array("h", pcm[:len(pcm) // 2 * 2])
+        if sys.byteorder == "big":
+            a.byteswap()
+        if not a:
+            return ""
+        mean = sum(a) // len(a)
+        peak = max(1, max(abs(v - mean) for v in a))
+        gain = min(12.0, 26000 / peak)  # the console's microphone is quiet
+        a = array.array("h", (max(-32768, min(32767, int((v - mean) * gain))) for v in a))
+        fd, path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        try:
+            with wave.open(path, "wb") as w:
+                w.setnchannels(1), w.setsampwidth(2), w.setframerate(16364)
+                w.writeframes(a.tobytes())
+            if self.stt == "fake":
+                shutil.copy(path, os.path.join(HOME, "last-voice.wav"))
+                return os.environ["CLAUDS_FAKE_STT"]
+            if self.stt == "whisper-cli":
+                o = subprocess.run(["whisper-cli", "-m", self.cfg.d["whisper_cpp_model"], "-nt", "-np", "-f", path], capture_output=True, text=True, timeout=120)
+                text = o.stdout
+            else:
+                self.warm()
+                segs, _ = self.model.transcribe(path, beam_size=3, vad_filter=True)
+                text = " ".join(s.text.strip() for s in segs)
+        finally:
+            os.unlink(path)
+        text = re.sub(r"\s+", " ", re.sub(r"[\[(][A-Za-z _]+[\])]", "", text)).strip()  # drops [BLANK_AUDIO] and similar
+        return text
+
+    def speak(self, text):
+        """Returns 16 kHz 16-bit mono PCM."""
+        fd, path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        try:
+            v = self.cfg.d.get("voice")
+            if self.tts == "say":
+                cmd = ["say", "-o", path, "--file-format=WAVE", "--data-format=LEI16@16000", "-f", "-"] + (["-v", v] if v else [])
+            elif self.tts == "piper":
+                cmd = ["piper", "--model", self.cfg.d["piper_model"], "--output_file", path]
+            else:
+                cmd = ["espeak-ng", "-w", path, "-s", "165", "--stdin"] + (["-v", v] if v else [])
+            subprocess.run(cmd, input=text.encode(), capture_output=True, timeout=60, check=True)
+            with wave.open(path, "rb") as w:
+                rate, a = w.getframerate(), array.array("h", w.readframes(w.getnframes()))
+        finally:
+            os.unlink(path)
+        if rate != 16000 and len(a) > 1:
+            n = len(a) * 16000 // rate
+            out = array.array("h", bytes(2 * n))
+            for i in range(n):
+                p = i * rate / 16000
+                j = min(int(p), len(a) - 2)
+                out[i] = int(a[j] + (a[j + 1] - a[j]) * min(1.0, p - j))
+            a = out
+        return a.tobytes()
+
+
+def speakable(t):
+    t = re.sub(r"```.*?(```|$)", " I've put the code on screen. ", t, flags=re.S)
+    t = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", t)
+    t = re.sub(r"https?://\S+", "a link", t)
+    t = re.sub(r"^\s*(#+|[-*+])\s+", "", t, flags=re.M)
+    return re.sub(r"\s+", " ", re.sub(r"[*_`#|>]", "", t)).strip()
+
+
+# ---------------------------------------------------------------- images
+def to_565(data):
+    from PIL import Image, ImageOps
+    Image.MAX_IMAGE_PIXELS = 50_000_000
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    im.draft("RGB", (IMG_W * 2, IMG_H * 2))
+    if im.mode in ("RGBA", "LA", "P"):
+        im = im.convert("RGBA")
+        bg = Image.new("RGBA", im.size, (247, 245, 240, 255))
+        im = Image.alpha_composite(bg, im)
+    im = im.convert("RGB")
+    im.thumbnail((IMG_W, IMG_H), Image.LANCZOS)
+    b = im.tobytes()
+    out = array.array("H", ((b[i] >> 3) << 11 | (b[i + 1] >> 2) << 5 | b[i + 2] >> 3 for i in range(0, len(b), 3)))
+    if sys.byteorder == "big":
+        out.byteswap()
+    return im.width, im.height, out.tobytes()
+
+
+def from_565(w, h, px):
+    from PIL import Image
+    a = array.array("H", px)
+    if sys.byteorder == "big":
+        a.byteswap()
+    rgb = bytearray(w * h * 3)
+    rgb[0::3] = bytes((v >> 11) * 255 // 31 for v in a)
+    rgb[1::3] = bytes((v >> 5 & 63) * 255 // 63 for v in a)
+    rgb[2::3] = bytes((v & 31) * 255 // 31 for v in a)
+    o = io.BytesIO()
+    Image.frombytes("RGB", (w, h), bytes(rgb)).save(o, "JPEG", quality=88)
+    return o.getvalue()
+
+
+def fetch_image(url):
+    """Fetches a public image. The person has already approved this exact address on the console."""
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("only web addresses can be loaded")
+    for info in socket.getaddrinfo(u.hostname, u.port or 443, type=socket.SOCK_STREAM):
+        if not ipaddress.ip_address(info[4][0].split("%")[0]).is_global:
+            raise ValueError("that address is on a private network")
+    req = urllib.request.Request(url, headers={"User-Agent": "ClauDS/" + VERSION})
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=20) as r:
+        data = r.read((15 << 20) + 1)
+    if len(data) > 15 << 20:
+        raise ValueError("that image is too big")
+    return data
+
+
+# ---------------------------------------------------------------- chats
+class Chat:
+    def __init__(self, d):
+        self.id, self.title, self.kind = d["id"], d["title"], d["kind"]
+        self.project, self.session = d.get("project", ""), d.get("session")
+        self.model, self.mode, self.effort = d.get("model", ""), d.get("mode", ""), d.get("effort", "")
+        self.updated = d.get("updated", time.time())
+        self.linked, self.cwd = d.get("linked", False), d.get("cwd")  # a session that began outside ClauDS
+        self.offset = 0
+        self.photos = []    # JPEGs waiting to go with the next message
+        self.msgs = d.get("msgs", [])  # [role, text]: u user, a assistant, t tool step, n notice, i image, e error
+        self.proc = None
+        self.running = False
+        self.queue = []
+        self.asks = {}      # id -> (frame type, fields, future)
+        self.voice = False
+        self.stopping = False
+
+    def dump(self):
+        return {k: getattr(self, k) for k in ("id", "title", "kind", "project", "session", "model", "mode", "effort", "updated", "linked", "cwd", "msgs")}
+
+
+SYSTEM = (
+    "The user is on a Nintendo 2DS/3DS running ClauDS, an unofficial client. The screen fits about 50 characters by 11 lines, so be brief: "
+    "lead with the answer, use short paragraphs and short lists, and avoid tables, wide code and emoji. "
+    "A message that starts with [voice] was spoken aloud and your reply will be read out: answer in one to three short plain sentences with no Markdown, "
+    "and expect transcription slips. When a choice is the user's to make, use the AskUserQuestion tool; its options appear as buttons on the console. "
+    "To show the user a picture, write ![short description](path) on its own line, with a path inside the working directory or an https address. "
+)
+SYSTEM_CODE = (
+    "You can also work on the console itself through the console_* tools: list and read its SD card, and install, replace or delete files on it. "
+    "The console asks the user to approve every one of those except listing. Say in the reason field, in plain words, what the action is for. "
+    "Read console_guide before you write a 3DS app. Only /3ds, /Themes and /Splashes can be written; never try to change firmware, Luma or boot files, or suggest doing so by hand."
+)
+
+
+def note(name, inp):
+    g = lambda k: str(inp.get(k, ""))
+    base = lambda p: os.path.basename(p.rstrip("/")) or p
+    if name == "Bash":
+        return "$ " + g("command").split("\n")[0][:120]
+    if name in ("Read", "Edit", "Write", "NotebookEdit"):
+        return "%s %s" % ({"Read": "Reading", "Edit": "Editing", "Write": "Writing"}.get(name, "Editing"), base(g("file_path") or g("notebook_path")))
+    if name in ("Grep", "Glob"):
+        return "Searching for " + g("pattern")[:80]
+    if name == "WebSearch":
+        return "Searching the web: " + g("query")[:80]
+    if name == "WebFetch":
+        return "Opening " + (urllib.parse.urlsplit(g("url")).hostname or "a page")
+    if name in ("Task", "Agent"):
+        return "Helper: " + g("description")[:80]
+    if name.startswith("mcp__console__"):
+        return {"console_list": "Looking at the SD card", "console_guide": "Reading the 3DS app guide"}.get(name[14:], "Asking about your SD card")
+    if name in ("AskUserQuestion", "TodoWrite", "TaskCreate", "TaskUpdate", "ToolSearch"):
+        return ""
+    return name.split("__")[-1].replace("_", " ")
+
+
+def describe(name, inp):
+    """Everything the person needs to judge a request, never silently shortened."""
+    title = {"Bash": "Run a command?", "Edit": "Edit a file?", "Write": "Write a file?", "WebFetch": "Open a web page?"}.get(name, "Use %s?" % name.split("__")[-1])
+    if name == "Bash":
+        d = str(inp.get("command", ""))
+        if inp.get("description"):
+            d += "\n\nClaude says: " + str(inp["description"])
+        extra = {k: v for k, v in inp.items() if k not in ("command", "description", "timeout")}
+        if extra:
+            d += "\n\nOptions: " + json.dumps(extra, ensure_ascii=False)
+    elif name == "Edit":
+        d = "%s%s\n\n" % (inp.get("file_path", ""), "\n(every match)" if inp.get("replace_all") else "")
+        d += "\n".join("- " + x for x in str(inp.get("old_string", "")).split("\n")) + "\n" + "\n".join("+ " + x for x in str(inp.get("new_string", "")).split("\n"))
+    elif name == "Write":
+        d = "%s\n\n%s" % (inp.get("file_path", ""), inp.get("content", ""))
+    else:
+        d = "\n".join("%s: %s" % (k, v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)) for k, v in inp.items())
+    d = "".join(c if c in "\n\t" or (c.isprintable() and not 0x202a <= ord(c) <= 0x202e and not 0x2066 <= ord(c) <= 0x2069) else "?" for c in d)
+    if len(d) > 24000:
+        d = "WARNING: too long to show in full. %d of %d characters are missing from the end.\n\n%s" % (len(d) - 24000, len(d), d[:24000])
+    return title, d
+
+
+class Sessions:
+    """Claude Code's own saved sessions on this computer (terminal, editor and desktop app), shown on the console and kept up to date.
+    The transcript format is internal to Claude Code and may change, so everything here skips what it doesn't recognise."""
+
+    def __init__(self, bridge):
+        self.b, self.seen, self.mine = bridge, {}, {}  # mine: when ClauDS itself last wrote a session
+        self.root = os.path.join(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude")), "projects")
+
+    @staticmethod
+    def parse(line):
+        """One transcript line -> a list of [role, text] and images."""
+        try:
+            d = json.loads(line)
+        except ValueError:
+            return []
+        if d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary") or d.get("type") not in ("user", "assistant"):
+            return []
+        c, out = (d.get("message") or {}).get("content"), []
+        for x in [{"type": "text", "text": c}] if isinstance(c, str) else c if isinstance(c, list) else []:
+            t = x.get("type")
+            if t == "text":
+                s = re.sub(r"<(system-reminder|local-command-\w+|command-\w+|ide_\w+)>.*?</\1>", "", x.get("text", ""), flags=re.S).strip()
+                if s and not s.startswith("[Request interrupted"):
+                    out.append(["u" if d["type"] == "user" else "a", s])
+            elif t == "tool_use":
+                n = note(x.get("name", ""), x.get("input") or {})
+                if n:
+                    out.append(["t", n])
+        return out
+
+    def path(self, c):
+        return self.seen.get(c.session, {}).get("path")
+
+    def size(self, c):
+        try:
+            return os.path.getsize(self.path(c))
+        except (OSError, TypeError):
+            return 0
+
+    def busy(self, c):
+        try:
+            m = os.path.getmtime(self.path(c))
+            return m != self.mine.get(c.session) and time.time() - m < 120
+        except (OSError, TypeError):
+            return False
+
+    def scan(self):
+        self.b.cfg.load()
+        if not self.b.cfg.d["sync"] or not os.path.isdir(self.root):
+            for i in [i for i, c in self.b.chats.items() if c.linked and not c.running]:
+                del self.b.chats[i]
+            return
+        files = []
+        for e in os.scandir(self.root):
+            if e.is_dir():
+                for f in os.scandir(e.path):
+                    if f.name.endswith(".jsonl") and re.fullmatch(r"[0-9a-f-]{36}", f.name[:-6]):
+                        st = f.stat()
+                        files.append((st.st_mtime, st.st_size, f.path, f.name[:-6]))
+        own = {c.session for c in self.b.chats.values() if not c.linked}
+        keep = set()
+        for mt, size, path, sid in sorted(files, reverse=True)[:80]:
+            if sid in own or len(keep) >= 50:
+                continue
+            m = self.seen.get(sid)
+            if not m or m["size"] != size:
+                m = self.seen[sid] = self.peek(path, size)
+            if not m["title"] or not m["cwd"] or os.path.realpath(m["cwd"]).startswith(os.path.realpath(HOME)):
+                continue
+            cid = hashlib.sha256(sid.encode()).hexdigest()[:16]
+            keep.add(cid)
+            c = self.b.chats.get(cid)
+            if not c:
+                c = self.b.chats[cid] = Chat({"id": cid, "title": "", "kind": "code", "session": sid, "linked": True, "cwd": m["cwd"], "project": os.path.basename(m["cwd"]) or m["cwd"]})
+            if not c.linked:
+                continue
+            c.title, c.updated = m["title"], mt
+            if c.id != self.b.open_id and not c.running:
+                c.msgs = [["a", m["last"]]] if m["last"] else []
+        for i in [i for i, c in self.b.chats.items() if c.linked and i not in keep and not c.running and i != self.b.open_id]:
+            del self.b.chats[i]
+
+    def peek(self, path, size):
+        """Reads the start and end of a transcript for its title, folder and last reply."""
+        m = {"path": path, "size": size, "title": "", "cwd": "", "last": ""}
+        first = named = ""
+        with open(path, "rb") as f:
+            head = f.read(200000)
+            f.seek(max(0, size - 200000))
+            tail = f.read() if size > 200000 else b""
+        for line in head.split(b"\n") + tail.split(b"\n"):
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            m["cwd"] = m["cwd"] or d.get("cwd") or ""
+            named = d.get("customTitle") or named or ""
+            m["title"] = d.get("aiTitle") or d.get("summary") or m["title"] if isinstance(d.get("aiTitle") or d.get("summary") or "", str) else m["title"]
+            for r, t in self.parse(line):
+                if r == "u" and not first:
+                    first = t
+                if r == "a":
+                    m["last"] = t[:500]
+        m["title"] = re.sub(r"\s+", " ", str(named or m["title"] or first))[:60]
+        return m
+
+    def load(self, c):
+        """Reads a whole session for display."""
+        c.msgs, c.offset = [], 0
+        self.more(c, quiet=True)
+        c.msgs = c.msgs[-80:]
+
+    def more(self, c, quiet=False):
+        path, new = self.path(c), []
+        if not path:
+            return
+        with open(path, "rb") as f:
+            f.seek(c.offset)
+            data = f.read()
+        cut = data.rfind(b"\n") + 1  # leave a half-written line for next time
+        c.offset += cut
+        for line in data[:cut].split(b"\n"):
+            new += self.parse(line)
+        for r, t in new:
+            if r == "a" and c.msgs and c.msgs[-1][0] == "a":
+                c.msgs[-1][1] += "\n\n" + t
+                t = "\n\n" + t
+            else:
+                c.msgs.append([r, t])
+            if not quiet:
+                self.b.to(c, {"u": "h", "a": "d", "t": "t"}[r], ("u" if r == "u" else "") + t)
+
+    async def follow(self):
+        """While a session is open on the console, shows what happens to it on the computer."""
+        tick = 0
+        while True:
+            await asyncio.sleep(1)
+            c = self.b.chats.get(self.b.open_id)
+            try:
+                if c and c.linked and not c.running and not c.proc:
+                    n = self.size(c)
+                    if n < c.offset:
+                        self.b.send_chat(c)
+                    elif n > c.offset:
+                        self.more(c)
+                tick += 1
+                if self.b.link and not self.b.open_id and tick % 5 == 0 and self.b.list_kind:  # keep the list fresh as well
+                    self.b.send_list(self.b.list_kind, force=False)
+            except Exception as e:
+                log("session sync:", repr(e))
+
+
+class Bridge:
+    def __init__(self, cfg):
+        self.cfg, self.voice = cfg, Voice(cfg)
+        self.chats, self.link, self.open_id = {}, None, None
+        self.dir, self.imgs = os.path.join(HOME, "chats"), os.path.join(HOME, "images")
+        os.makedirs(self.dir, exist_ok=True), os.makedirs(self.imgs, exist_ok=True)
+        for f in os.listdir(self.dir):
+            if f.endswith(".json"):
+                try:
+                    with open(os.path.join(self.dir, f)) as fh:
+                        c = Chat(json.load(fh))
+                    self.chats[c.id] = c
+                except Exception as e:
+                    log("skipping unreadable chat", f, e)
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(HOME, "pair.html"))  # left by an early version
+        self.fileops, self.nid = {}, 0
+        self.tts_q, self.tts_buf, self.tts_gen = asyncio.Queue(), "", 0
+        self.mcp_token, self.mcp_port = secrets.token_hex(16), 0
+        self.claude = os.environ.get("CLAUDS_CLAUDE") or shutil.which("claude") or next((p for p in (os.path.expanduser("~/.local/bin/claude"), os.path.expanduser("~/.claude/local/claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude") if os.path.exists(p)), None)
+        self.hung_up = {}
+        self.unauth, self.pair_until, self.pair_answer, self.pairing, self.qr_key = 0, 0, None, False, None
+        self.sync = Sessions(self)
+
+    # ---- talking to the console
+    def send(self, typ, *f, raw=None):
+        if self.link:
+            try:
+                self.link.send(typ, *f, raw=raw)
+            except Exception:
+                pass
+
+    def to(self, chat, typ, *f, raw=None):
+        if chat.id == self.open_id:
+            self.send(typ, *f, raw=raw)
+
+    def save(self, c):
+        if c.linked:  # Claude Code keeps the transcript; ClauDS doesn't store a second copy
+            return
+        c.updated = time.time()
+        p = os.path.join(self.dir, c.id + ".json")
+        with open(p + ".new", "w") as f:
+            json.dump(c.dump(), f, ensure_ascii=False)
+        os.replace(p + ".new", p)
+
+    list_kind = None
+    list_last = None
+
+    def send_list(self, kind, force=True):
+        self.list_kind = kind
+        def ago(t):
+            s = time.time() - t
+            return "just now" if s < 90 else "%d min ago" % (s // 60) if s < 5400 else "%d h ago" % (s // 3600) if s < 129600 else time.strftime("%d %b", time.localtime(t)).lstrip("0")
+        out = []
+        if kind == "code":
+            self.sync.scan()
+        for c in sorted((c for c in self.chats.values() if c.kind == kind), key=lambda c: -c.updated)[:60]:
+            last = next((t for r, t in reversed(c.msgs) if r == "a"), "" if c.linked else "No reply yet.")
+            sub = " \u00b7 ".join(x for x in (c.project, "Needs your OK" if c.asks else ago(c.updated)) if x)
+            out += [c.id, c.title, sub, last[:500], "1" if c.running else "0"]
+        if force or out != self.list_last:
+            self.send("l", *out) if out else self.send("l")
+        self.list_last = out
+
+    def send_chat(self, c):
+        self.open_id = c.id
+        if c.linked and not c.running and not c.proc:
+            self.sync.load(c)
+        self.send("o", c.id, c.title, "c" if c.kind == "code" else "h", c.model, c.mode, c.effort, len(c.photos))
+        for r, t in c.msgs[-150:]:
+            self.send("h", r + t[-12000:])
+        self.send("r", "1" if c.running else "0")
+        for i, (typ, fields, _) in c.asks.items():
+            self.send(typ, i, *fields)
+
+    def add(self, c, role, text):
+        c.msgs.append([role, text])
+        if role in "utn":
+            self.to(c, "t" if role == "t" else "h", ("" if role == "t" else role) + text)
+        self.save(c)
+
+    async def ask(self, c, typ, *fields):
+        """Shows a card on the console and waits, for as long as it takes, for the answer."""
+        self.nid += 1
+        i, fut = "a%d" % self.nid, asyncio.get_running_loop().create_future()
+        c.asks[i] = (typ, fields, fut)
+        self.to(c, typ, i, *fields)
+        try:
+            return await fut
+        finally:
+            c.asks.pop(i, None)
+            self.to(c, "Q", i)
+
+    # ---- running Claude Code
+    async def start(self, c):
+        if c.kind == "code":
+            self.cfg.load()
+            cwd = c.cwd if c.linked else self.cfg.d["projects"].get(c.project)
+            if not cwd or not os.path.isdir(cwd):
+                raise RuntimeError("The project folder for this chat isn't shared with the bridge any more.")
+        else:
+            cwd = os.path.join(HOME, "home")
+            os.makedirs(cwd, exist_ok=True)
+        if not self.claude:
+            raise RuntimeError("Claude Code isn't installed where the bridge runs.")
+        a = [self.claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+             "--permission-prompt-tool", "stdio", "--permission-mode", c.mode if c.kind == "code" and c.mode in ("acceptEdits", "plan") else "default", "--append-system-prompt", SYSTEM + (SYSTEM_CODE if c.kind == "code" else "")]
+        if c.kind == "home":
+            a += ["--tools", "WebSearch,WebFetch,AskUserQuestion", "--allowedTools", "WebSearch,WebFetch", "--strict-mcp-config"]
+        else:
+            p = os.path.join(HOME, "mcp.json")
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump({"mcpServers": {"console": {"type": "stdio", "command": sys.executable, "args": [os.path.abspath(__file__), "mcp"],
+                          "env": {"CLAUDS_MCP": "%d:%s" % (self.mcp_port, self.mcp_token)}}}}, f)
+            a += ["--mcp-config", p]
+        if c.model:
+            a += ["--model", c.model]
+        if c.effort:
+            a += ["--effort", c.effort]
+        if c.session:
+            a += ["--resume", c.session]
+            if c.linked and self.sync.busy(c):  # two programs writing one transcript would lose messages
+                a += ["--fork-session"]
+                self.chats.pop(c.id, None)
+                was_open = self.open_id == c.id
+                c.linked, c.title, c.id = False, (c.title + " (copy)")[:60], secrets.token_hex(8)
+                self.chats[c.id] = c
+                c.msgs.insert(len(c.msgs) - 1, ["n", "This session is in use on your computer, so ClauDS is carrying on in a copy"])
+                self.save(c)
+                if was_open:
+                    self.send_chat(c)
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDS_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
+        if not os.environ.get("CLAUDS_USE_API_KEY"):  # use the plan login, not a stray key that bills per token
+            env.pop("ANTHROPIC_API_KEY", None), env.pop("ANTHROPIC_AUTH_TOKEN", None)
+        c.proc = await asyncio.create_subprocess_exec(*a, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, limit=64 << 20)
+        c.streamed, c.errtail, c.cwd = set(), "", cwd
+        asyncio.create_task(self.read_err(c, c.proc))
+        asyncio.create_task(self.read_out(c, c.proc))
+        self.write(c, {"type": "control_request", "request_id": "init", "request": {"subtype": "initialize", "hooks": None}})
+
+    def write(self, c, obj):
+        if c.proc and c.proc.returncode is None:
+            c.proc.stdin.write(json.dumps(obj).encode() + b"\n")
+
+    async def read_err(self, c, p):
+        async for line in p.stderr:
+            c.errtail = (c.errtail + line.decode("utf-8", "replace"))[-600:]
+
+    async def read_out(self, c, p):
+        try:
+            async for line in p.stdout:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                try:
+                    self.event(c, ev)
+                except Exception as e:
+                    log("couldn't handle an event:", repr(e))
+        except Exception as e:
+            log("reading Claude Code failed:", repr(e))
+        await p.wait()
+        if c.proc is p:
+            c.proc = None
+            if c.running:
+                self.finish(c, "" if c.stopping else "Claude Code stopped unexpectedly. " + c.errtail.strip()[-300:])
+
+    async def turn(self, c, text, voice, photos=()):
+        c.running, c.stopping, c.voice = True, False, voice
+        self.tts_buf = ""
+        self.to(c, "s")
+        self.to(c, "r", "1")
+        try:
+            if not c.proc or c.proc.returncode is not None:
+                await self.start(c)
+            self.write(c, {"type": "user", "message": {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(p).decode()}} for p in photos] + [{"type": "text", "text": ("[voice] " if voice else "") + text}]}, "parent_tool_use_id": None, "session_id": c.session or ""})
+            await c.proc.stdin.drain()
+        except Exception as e:
+            self.finish(c, str(e) or repr(e))
+
+    def submit(self, c, text, voice=False):
+        text, photos = text.strip(), c.photos
+        if not text and not photos:
+            return
+        text, c.photos = text or "What's in this photo?", []
+        if photos:
+            self.to(c, "c", 0)
+        send = text
+        if c.msgs and not c.session and any(r == "a" for r, _ in c.msgs):  # an imported chat: Claude needs to hear what was said
+            old = "\n\n".join("%s: %s" % ("User" if r == "u" else "Claude", t) for r, t in c.msgs if r in "ua")[-60000:]
+            send = "<earlier_conversation>\n%s\n</earlier_conversation>\nThat is our earlier chat, imported from claude.ai. Carry on from it. My new message:\n%s" % (old, text)
+        if not c.linked and not any(r == "u" for r, _ in c.msgs):
+            c.title = re.sub(r"\s+", " ", text)[:60]
+            self.to(c, "T", c.title)
+        self.add(c, "u", text)
+        if c.running:
+            c.queue.append((send, voice, photos))
+            self.to(c, "r", "1")
+        else:
+            c.running = True
+            asyncio.create_task(self.turn(c, send, voice, photos))
+
+    def finish(self, c, err=""):
+        c.running = False
+        if err:
+            c.msgs.append(["e", err])
+        self.save(c)
+        self.to(c, "z", err)
+        if c.voice:
+            self.say(c, "", True)
+        if c.queue and not err:
+            t, v, ph = c.queue.pop(0)
+            c.running = True
+            asyncio.create_task(self.turn(c, t, v, ph))
+        elif c.linked:
+            asyncio.create_task(self.release(c))
+        else:
+            c.queue = []
+            asyncio.get_running_loop().call_later(900, lambda: asyncio.create_task(self.reap(c)))
+
+    async def reap(self, c):
+        if c.proc and not c.running and time.time() - c.updated > 850:
+            await self.kill(c)
+
+    async def release(self, c):
+        await self.kill(c)
+        c.offset, c.updated = self.sync.size(c), time.time()
+        with contextlib.suppress(OSError, TypeError):
+            self.sync.mine[c.session] = os.path.getmtime(self.sync.path(c))
+
+    async def kill(self, c):
+        p, c.proc = c.proc, None
+        if p and p.returncode is None:
+            p.stdin.close()
+            try:
+                await asyncio.wait_for(p.wait(), 5)
+            except asyncio.TimeoutError:
+                p.kill()
+
+    async def stop(self, c):
+        for _, _, fut in list(c.asks.values()):
+            if not fut.done():
+                fut.set_result(None)
+        self.hush()
+        c.queue = []
+        if not c.running:
+            return
+        c.stopping = True
+        self.write(c, {"type": "control_request", "request_id": "int%d" % time.time_ns(), "request": {"subtype": "interrupt"}})
+        p = c.proc
+        await asyncio.sleep(6)
+        if c.running and c.stopping and c.proc is p and p:
+            p.kill()
+
+    def text(self, c, t):
+        if c.msgs and c.msgs[-1][0] == "a":
+            c.msgs[-1][1] += t
+        else:
+            c.msgs.append(["a", t])
+        self.to(c, "d", t)
+        if c.voice:
+            self.say(c, t)
+
+    def event(self, c, ev):
+        typ = ev.get("type")
+        if typ == "control_request":
+            asyncio.create_task(self.control(c, ev, c.proc))
+            return
+        if ev.get("session_id") and typ in ("system", "result"):
+            c.session = ev["session_id"]
+        if ev.get("parent_tool_use_id") and typ != "user":
+            return
+        if typ == "stream_event":
+            e = ev["event"]
+            if e["type"] == "message_start":
+                c.mid, c.brk = e["message"].get("id"), False
+                if not c.running:  # background work woke Claude up again
+                    c.running, c.stopping = True, False
+                    self.to(c, "r", "1")
+            elif e["type"] == "content_block_start" and e["content_block"]["type"] == "text":
+                c.brk = bool(c.msgs and c.msgs[-1][0] == "a" and c.msgs[-1][1].strip())
+            elif e["type"] == "content_block_delta" and e["delta"].get("type") == "text_delta" and e["delta"]["text"]:
+                c.streamed.add(getattr(c, "mid", None))
+                self.text(c, ("\n\n" if getattr(c, "brk", False) else "") + e["delta"]["text"])
+                c.brk = False
+        elif typ == "assistant":
+            m = ev["message"]
+            for b in m.get("content", []):
+                if b["type"] == "text" and b["text"].strip():
+                    if m.get("id") not in c.streamed:
+                        self.text(c, b["text"])
+                    for alt, src in re.findall(r"!\[([^\]]*)\]\(\s*<?([^)>]+?)>?\s*\)", b["text"]):
+                        asyncio.create_task(self.show_image(c, src.strip(), alt))
+                elif b["type"] == "tool_use":
+                    n = note(b["name"], b.get("input") or {})
+                    if n:
+                        self.add(c, "t", n)
+        elif typ == "user":
+            for b in ev["message"]["content"] if isinstance(ev["message"].get("content"), list) else []:
+                for x in b["content"] if b.get("type") == "tool_result" and isinstance(b.get("content"), list) else []:
+                    if x.get("type") == "image" and x.get("source", {}).get("type") == "base64":
+                        asyncio.create_task(self.add_image(c, base64.b64decode(x["source"]["data"]), ""))
+        elif typ == "result":
+            err = ""
+            if ev.get("is_error") or ev.get("subtype") != "success":
+                err = "" if c.stopping else str(ev.get("result") or "; ".join(map(str, ev.get("errors") or [])) or ev.get("subtype"))
+                if re.search(r"/login|authenticat|not logged in", err, re.I):
+                    err += "\nOn the computer running the bridge, open a terminal, run: claude\nthen type /login."
+                if c.msgs and c.msgs[-1][0] == "a" and c.msgs[-1][1].strip() == str(ev.get("result", "")).strip():
+                    c.msgs.pop()
+                    self.send_chat(c) if c.id == self.open_id else None
+            self.finish(c, err)
+
+    async def control(self, c, ev, proc):
+        req, rid = ev["request"], ev["request_id"]
+        if req.get("subtype") != "can_use_tool":
+            res = {"subtype": "error", "request_id": rid, "error": "not supported"}
+        else:
+            name, inp = req["tool_name"], req.get("input") or {}
+            if name == "AskUserQuestion":
+                r = await self.questions(c, inp)
+            elif name.startswith("mcp__console__"):
+                r = {"behavior": "allow", "updatedInput": inp}  # the console itself asks, see sdcard.c
+            elif name == "ExitPlanMode":
+                a = await self.ask(c, "q", "Go ahead with this plan?", str(inp.get("plan") or "(Claude's plan is in the chat.)"))
+                if a == ["1"]:  # leave plan mode for Ask first, so each change is still approved
+                    c.mode = ""
+                    self.to(c, "m", "")
+                    r = {"behavior": "allow", "updatedInput": inp, "updatedPermissions": [{"type": "setMode", "mode": "default", "destination": "session"}]}
+                else:
+                    r = {"behavior": "deny", "message": "The user wants to change the plan. Ask what they'd like different."}
+            else:
+                a = await self.ask(c, "q", *describe(name, inp))
+                r = {"behavior": "allow", "updatedInput": inp} if a == ["1"] else {"behavior": "deny", "message": "The user said no on the console. Don't try another way to do the same thing; ask what they'd prefer."}
+            res = {"subtype": "success", "request_id": rid, "response": r}
+        if c.proc is proc:
+            self.write(c, {"type": "control_response", "response": res})
+
+    async def questions(self, c, inp):
+        answers = {}
+        for q in inp.get("questions", []):
+            opts = [o for o in q.get("options", [])][:12]
+            f = ["1" if q.get("multiSelect") else "0", q.get("header", ""), q.get("question", "")]
+            for o in opts:
+                f += [o.get("label", ""), o.get("description", "")]
+            a = await self.ask(c, "u", *f)
+            if not a:
+                return {"behavior": "deny", "message": "The user chose not to answer. Carry on with a sensible default, or ask in a normal message."}
+            answers[q.get("question", "")] = ", ".join(a)
+            self.add(c, "u", ", ".join(a))
+        return {"behavior": "allow", "updatedInput": dict(inp, answers=answers)}
+
+    # ---- images
+    async def show_image(self, c, src, alt):
+        try:
+            if re.match(r"https?://", src):
+                # Loading a web image tells that site something, so the person sees the whole address first.
+                if await self.ask(c, "q", "Load a picture from the web?", src) != ["1"]:
+                    return
+                data = await asyncio.get_running_loop().run_in_executor(None, fetch_image, src)
+            else:
+                root = os.path.realpath(c.cwd)
+                p = os.path.realpath(os.path.join(root, urllib.parse.unquote(src.replace("file://", ""))))
+                if os.path.commonpath([root, p]) != root or os.path.getsize(p) > 30 << 20:
+                    raise ValueError("it isn't inside the project folder")
+                with open(p, "rb") as f:
+                    data = f.read()
+            await self.add_image(c, data, alt)
+        except Exception as e:
+            self.add(c, "n", "Couldn't show the picture: %s" % e)
+
+    async def add_image(self, c, data, alt):
+        try:
+            w, h, px = await asyncio.get_running_loop().run_in_executor(None, to_565, data)
+        except ImportError:
+            self.add(c, "n", "Pictures need Pillow on the bridge (pip install pillow)")
+            return
+        except Exception as e:
+            self.add(c, "n", "Couldn't read that picture: %s" % type(e).__name__)
+            return
+        i = secrets.token_hex(8)
+        with open(os.path.join(self.imgs, i), "wb") as f:
+            f.write(px)
+        c.msgs.append(["i", "%s %d %d %s" % (i, w, h, alt)])
+        self.save(c)
+        self.to(c, "i", c.msgs[-1][1])
+
+    # ---- speech
+    def hush(self):
+        self.tts_gen += 1
+        self.tts_buf = ""
+
+    def say(self, c, t, end=False):
+        if not self.voice.tts:
+            return
+        self.tts_buf += t
+        while True:  # one sentence at a time, so speech starts early
+            if self.tts_buf.count("```") % 2 and not end:
+                return
+            m = re.search(r"[.!?:]['\")\]]*\s+|\n+", self.tts_buf)
+            if not m or (m.end() < 12 and not end):
+                break
+            self.tts_q.put_nowait((self.tts_gen, c.id, self.tts_buf[:m.end()]))
+            self.tts_buf = self.tts_buf[m.end():]
+        if end:
+            self.tts_q.put_nowait((self.tts_gen, c.id, self.tts_buf))
+            self.tts_q.put_nowait((self.tts_gen, c.id, None))
+            self.tts_buf = ""
+
+    async def tts_worker(self):
+        while True:
+            gen, cid, t = await self.tts_q.get()
+            if gen != self.tts_gen or cid != self.open_id or not self.link:
+                continue
+            if t is None:
+                self.send("W")
+                continue
+            t = speakable(t)
+            if not re.search(r"\w", t):
+                continue
+            try:
+                pcm = await asyncio.get_running_loop().run_in_executor(None, self.voice.speak, t)
+                if gen == self.tts_gen and cid == self.open_id:
+                    self.send("w", raw=pcm)
+            except Exception as e:
+                log("speech failed:", e)
+
+    async def heard(self, c, mode, pcm):
+        if not self.voice.stt:
+            self.send("v", "0", "Voice isn't set up on the bridge")
+            return
+        try:
+            t = await asyncio.get_running_loop().run_in_executor(None, self.voice.transcribe, pcm)
+        except Exception as e:
+            log("transcription failed:", repr(e))
+            self.send("v", "0", "Couldn't turn that into text")
+            return
+        self.send("v", "1", t)
+        if mode == "1" and t and c:
+            self.submit(c, t, voice=True)
+
+    # ---- console messages
+    async def handle(self, typ, body):
+        f = body.decode("utf-8", "replace").split("\0") if typ not in "VFC" else []
+        c = self.chats.get(self.open_id)
+        if typ == "H":
+            self.send("I", socket.gethostname().split(".")[0], "1" if self.voice.stt else "0", "1" if self.voice.tts else "0")
+        elif typ == "K":
+            self.send("k")
+        elif typ == "L":
+            self.send_list("code" if f[0] == "code" else "home")
+        elif typ == "P":
+            self.cfg.load()
+            self.send("p", *self.cfg.d["projects"]) if self.cfg.d["projects"] else self.send("p")
+        elif typ == "N":
+            kind, project = ("code", f[1]) if f[0] == "code" else ("home", "")
+            if kind == "code" and project not in self.cfg.d["projects"]:
+                self.send("E", "That project isn't shared any more")
+                return
+            c = Chat({"id": secrets.token_hex(8), "title": "New chat" if kind == "home" else "New session", "kind": kind, "project": project, **self.cfg.d.get("defaults", {}).get(kind, {})})
+            self.chats[c.id] = c
+            self.send_chat(c)
+        elif typ == "O":
+            if self.open_id and self.open_id != f[0]:
+                self.hush()
+                if c and not c.msgs:
+                    self.chats.pop(c.id, None)
+            self.open_id = None
+            if f[0] in self.chats:
+                self.send_chat(self.chats[f[0]])
+        elif typ == "S" and c:
+            self.submit(c, f[0])
+        elif typ == "X" and c:
+            self.hush()
+            if f[0] != "voice":
+                asyncio.create_task(self.stop(c))
+        elif typ in "AU" and c:
+            a = c.asks.get(f[0])
+            if a and a[0] == {"A": "q", "U": "u"}[typ] and not a[2].done():
+                a[2].set_result(f[1:])
+        elif typ == "G" and c and re.fullmatch(r"[0-9a-f]{16}", f[0]) and any(r == "i" and t.startswith(f[0]) for r, t in c.msgs):
+            with open(os.path.join(self.imgs, f[0]), "rb") as fh:
+                self.send("b", f[0], raw=fh.read())
+        elif typ == "M" and c and len(f) > 1:
+            allowed = {"mode": ("", "acceptEdits", "plan"), "model": ("", "haiku", "sonnet", "opus", "fable"), "effort": ("", "low", "medium", "high")}
+            if f[1] not in allowed.get(f[0], ()) or c.running:
+                self.send("E", "Wait for Claude to finish first")
+                return
+            setattr(c, f[0], f[1])
+            if f[0] != "mode":  # new chats start with the last model and effort, but always in Ask first
+                with self.cfg.change() as d:
+                    d.setdefault("defaults", {}).setdefault(c.kind, {})[f[0]] = f[1]
+            await self.kill(c)  # the next message starts Claude Code again with the new options
+            self.save(c)
+        elif typ == "C" and c:
+            w, h, px = body.split(b"\0", 2)
+            w, h = int(w), int(h)
+            if (w, h) != (640, 480) or len(px) != w * h * 2 or len(c.photos) >= 4:
+                self.send("c", len(c.photos))
+                return
+            try:
+                jpg = await asyncio.get_running_loop().run_in_executor(None, from_565, w, h, px)
+            except ImportError:
+                self.send("c", len(c.photos)), self.send("E", "Photos need Pillow on the bridge")
+                return
+            c.photos.append(jpg)
+            await self.add_image(c, jpg, "Your photo")
+            self.send("c", len(c.photos))
+        elif typ == "V":
+            asyncio.create_task(self.heard(c, chr(body[0]), body[1:]))
+        elif typ == "F":
+            i, ok, data = body.split(b"\0", 2)
+            fut = self.fileops.pop(i.decode(), None)
+            if fut and not fut.done():
+                fut.set_result((ok == b"1", data))
+
+    async def client(self, r, w):
+        who = (w.get_extra_info("peername") or ("?",))[0]
+        if self.unauth >= 16:
+            w.close()
+            return
+        self.unauth += 1
+        link = Link(r, w)
+        try:
+            magic = await asyncio.wait_for(r.readexactly(4), 10)
+            if magic == b"CDP1":
+                await asyncio.wait_for(self.pair(r, w, who), 130)
+                w.close()
+                return
+            if magic != b"CDS1":
+                raise ValueError("not a ClauDS console")
+            keys = self.cfg.keys()
+            if self.qr_key and time.time() < self.pair_until:
+                keys[hashlib.sha256(b"id" + self.qr_key).digest()[:8]] = self.qr_key
+            await asyncio.wait_for(link.handshake(keys), 10)
+            if link.key == self.qr_key:  # scanned: the first console to use the code gets it, and nobody after
+                self.cfg.add_device(self.qr_key, "Console paired from " + who)
+                self.close_pairing()
+                log("paired by QR code")
+        except Exception as e:
+            if isinstance(e, (asyncio.IncompleteReadError, ConnectionError)):
+                if time.time() - self.hung_up.get(who, 0) > 60:  # once a minute is plenty
+                    log(who, "connected but hung up before saying anything. It should try again by itself")
+                self.hung_up[who] = time.time()
+            else:
+                log("refused a connection from", who, "-", str(e) or type(e).__name__)
+            w.close()
+            return
+        finally:
+            self.unauth -= 1
+        if self.link:  # one console at a time: tell the old one, so the two don't keep taking turns
+            with contextlib.suppress(Exception):
+                self.link.send("D")
+                await asyncio.wait_for(self.link.w.drain(), 2)
+            self.link.w.close()
+        self.link, self.open_id = link, None
+        log("console connected from", who)
+        try:
+            while True:
+                typ, body = await asyncio.wait_for(link.recv(), 45)
+                if self.link is not link:
+                    break
+                if typ == "K" and link.key not in self.cfg.keys().values():
+                    raise ValueError("this console was unpaired")
+                try:
+                    await self.handle(typ, body)
+                except Exception as e:
+                    log("couldn't handle a", repr(typ), "message:", repr(e))
+                await w.drain()
+        except Exception as e:
+            log("console disconnected", "" if isinstance(e, (asyncio.IncompleteReadError, ConnectionError)) else repr(e), "- any running work carries on")
+        finally:
+            if self.link is link:
+                self.link = self.open_id = None
+                for fut in self.fileops.values():
+                    if not fut.done():
+                        fut.set_result((False, b"The console disconnected before answering."))
+                self.fileops.clear()
+            w.close()
+
+    # ---- pairing: the person compares six digits on both screens (docs/PROTOCOL.md)
+    async def pair(self, r, w, who):
+        if time.time() > self.pair_until or self.pairing:
+            raise ValueError("pairing isn't open. Type p and press Enter here to allow it")
+        self.pairing = True
+        try:
+            commit = await r.readexactly(32)
+            sk, sn = secrets.token_bytes(32), secrets.token_bytes(16)
+            pk = x25519(sk, (9).to_bytes(32, "little"))
+            w.write(pk + sn)
+            await w.drain()
+            their = await asyncio.wait_for(r.readexactly(48), 10)
+            cpk, cn = their[:32], their[32:]
+            if not hmac.compare_digest(hashlib.sha256(b"commit" + their).digest(), commit):
+                raise ValueError("pairing data was changed on the way")
+            shared = x25519(sk, cpk)
+            if shared == bytes(32):
+                raise ValueError("bad pairing key")
+            tr = cpk + cn + pk + sn
+            code = "%06d" % (int.from_bytes(hashlib.sha256(b"code" + tr).digest()[:4], "big") % 1000000)
+            print("\n  A console at %s wants to pair. It should show this code:\n\n        %s %s\n\n  Is that what's on the console? Type y or n, then Enter: " % (who, code[:3], code[3:]), end="", flush=True)
+            self.pair_answer = asyncio.get_running_loop().create_future()
+            master = mac(shared, b"pair", tr)
+            console = asyncio.ensure_future(r.readexactly(32))
+            try:
+                done, _ = await asyncio.wait({console, self.pair_answer}, return_when=asyncio.FIRST_COMPLETED)
+                if console in done:
+                    console.result()  # raises if the console said no and hung up
+                if not await self.pair_answer:
+                    raise ValueError("you said the codes don't match")
+                if not hmac.compare_digest(await console, mac(master, b"console ok")):
+                    raise ValueError("the console's confirmation was wrong")
+            finally:
+                console.cancel()
+            self.cfg.add_device(mac(master, b"device key"), "Console paired from " + who)
+            w.write(mac(master, b"bridge ok"))
+            await w.drain()
+            self.close_pairing()
+            log("paired. The console will connect by itself")
+            await asyncio.sleep(1)
+        finally:
+            self.pairing, self.pair_answer = False, None
+
+    def typed(self, line):
+        line = line.strip().lower()
+        if self.pair_answer and not self.pair_answer.done():
+            self.pair_answer.set_result(line in ("y", "yes"))
+        elif line == "p":
+            self.open_pairing()
+        elif line:
+            print("Type p to pair a console, or press Ctrl-C to stop.", flush=True)
+
+    def close_pairing(self):
+        self.pair_until, self.qr_key = 0, None
+
+    @staticmethod
+    def draw_qr(q):
+        """The console's camera is low resolution and can't focus up close, so each square has to be big:
+        two characters wide and one line tall, in background colours so there are no gaps between lines."""
+        n, m = q.get_size(), 2
+        rows, cols = n + 2 * m + 6, 2 * (n + 2 * m) + 4
+        size = shutil.get_terminal_size((0, 0))
+        if sys.stdout.isatty() and (size.lines < rows or size.columns < cols):
+            print("\033[8;%d;%dt" % (max(size.lines, rows), max(size.columns, cols)), end="", flush=True)  # ask the window to grow
+            time.sleep(.4)
+            size = shutil.get_terminal_size((0, 0))
+        print()
+        for y in range(-m, n + m):
+            print("  " + "".join("\033[48;5;%dm  " % (16 if q.get_module(x, y) else 231) for x in range(-m, n + m)) + "\033[0m")
+        if sys.stdout.isatty() and (size.lines < rows or size.columns < cols):
+            print("\n  Can't see the whole code? Make this window bigger, then type p and press Enter.")
+
+    def open_pairing(self):
+        """Opens both ways to pair for three minutes: a QR code to scan, or six digits to compare."""
+        self.close_pairing()
+        self.pair_until = time.time() + 180
+        asyncio.get_running_loop().call_later(181, lambda: time.time() > self.pair_until and self.close_pairing())
+        host = (self.cfg.d["addresses"] or [None])[0] if os.environ.get("CLAUDS_QR_REMOTE") else None
+        host = host or "%s:%d" % (lan_ip() or "127.0.0.1", self.cfg.d["port"])
+        secret = secrets.token_hex(16).upper()
+        self.qr_key = hashlib.sha256(b"qr" + secret.encode()).digest()
+        try:
+            from qrcodegen import QrCode
+            q = QrCode.encode_text("CLAUDS:%s:%s" % (secret, host.upper()), QrCode.Ecc.LOW)
+        except Exception as e:
+            q = None
+            log("no QR code:", e)
+        if q:
+            self.draw_qr(q)
+        print("\n  On the console, open ClauDS and scan this, or choose \"Compare a code\". Open for 3 minutes.\n", flush=True)
+
+    async def beacon(self):
+        """Lets consoles on the same network find this computer. Carries no secrets."""
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        name = re.sub(r"[^ -~]", "", socket.gethostname().split(".")[0])[:40].encode()
+        while True:
+            if not self.link:
+                msg = b"CDSB" + struct.pack(">HB", self.cfg.d["port"], 1 if time.time() < self.pair_until else 0) + name
+                for a in {"255.255.255.255", re.sub(r"\d+$", "255", lan_ip() or "255.255.255.255"), *os.environ.get("CLAUDS_BEACON", "").split()}:
+                    try:
+                        s.sendto(msg, (a, 4748))
+                    except OSError:
+                        pass
+            await asyncio.sleep(2)
+
+    # ---- the console_* tools, called by the MCP process below
+    async def fileop(self, op, path, reason="", data=b""):
+        if not self.link:
+            return False, b"The console isn't connected. Ask the user to open ClauDS, then try again."
+        self.nid += 1
+        i, fut = "f%d" % self.nid, asyncio.get_running_loop().create_future()
+        self.fileops[i] = fut
+        self.send("f", i, op, path, reason, raw=data)
+        return await fut
+
+    async def mcp_client(self, r, w):
+        try:
+            d = json.loads(await r.readline())
+            if not hmac.compare_digest(str(d.get("token", "")), self.mcp_token):
+                return
+            ok, data = await self.fileop(d["op"], d["path"], d.get("reason", ""), base64.b64decode(d.get("data", "")))
+            w.write(json.dumps({"ok": ok, "data": base64.b64encode(data).decode()}).encode() + b"\n")
+            await w.drain()
+        except Exception as e:
+            log("console tool failed:", repr(e))
+        finally:
+            w.close()
+
+    async def run(self):
+        s = await asyncio.start_server(self.client, "0.0.0.0", self.cfg.d["port"], limit=1 << 20)
+        m = await asyncio.start_server(self.mcp_client, "127.0.0.1", 0, limit=16 << 20)
+        self.mcp_port = m.sockets[0].getsockname()[1]
+        asyncio.create_task(self.tts_worker())
+        asyncio.create_task(self.beacon())
+        asyncio.create_task(self.sync.follow())
+        loop = asyncio.get_running_loop()
+        if sys.stdin and not sys.stdin.closed:
+            def reader():
+                for line in sys.stdin:
+                    loop.call_soon_threadsafe(self.typed, line)
+            threading.Thread(target=reader, daemon=True).start()
+        print("\nClauDS bridge %s\n  Claude Code: %s\n  Listening:   %s:%d\n  Voice in:    %s\n  Voice out:   %s\n  Projects:    %s\n" % (
+            VERSION, self.claude or "NOT FOUND - install it from https://code.claude.com", lan_ip() or "0.0.0.0", self.cfg.d["port"],
+            self.voice.stt or "off (pip install faster-whisper)", self.voice.tts or "off", ", ".join(self.cfg.d["projects"]) or "none yet"), flush=True)
+        print("  Other sessions on this computer: %s\n  Paired consoles: %d\n" % ("shown, live" if self.cfg.d["sync"] else "hidden (turn on with: sync on)", len(self.cfg.keys())), flush=True)
+        if not self.cfg.keys() or "--pair" in sys.argv:
+            self.open_pairing()
+        if self.voice.stt == "faster-whisper":
+            log("loading the speech model (the first time downloads it)")
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, self.voice.warm)
+                log("speech model ready")
+            except Exception as e:
+                self.voice.stt = None
+                log("voice input is off, the speech model didn't load:", e)
+        async with s, m:
+            await s.serve_forever()
+
+
+# ---------------------------------------------------------------- MCP server that Claude Code starts
+GUIDE = """Writing apps for the user's 3DS/2DS
+- Build homebrew .3dsx apps in C with devkitPro (devkitARM + libctru). Check for it with: ls "$DEVKITPRO/devkitARM" || ls /opt/devkitpro. If it's missing, tell the user it needs installing from https://devkitpro.org/wiki/Getting_Started, or use Docker: docker run --rm -v "$PWD":/src -w /src devkitpro/devkitarm make
+- Start from the template in $DEVKITPRO/examples/3ds/templates/application (same Makefile). Set APP_TITLE, APP_DESCRIPTION, APP_AUTHOR and a 48x48 ICON.
+- Top screen 400x240, bottom touch screen 320x240. Always let START exit back to the Homebrew Launcher, and keep aptMainLoop() as the main loop condition.
+- For drawing use citro2d; for sound use csnd so no DSP dump is needed. Store data under /3ds/<AppName>/.
+- Install with console_install. The app then appears in the Homebrew Launcher; the user quits ClauDS with START to open it.
+- Never write code that touches NAND, firmware, Luma, boot files, titles or tickets."""
+TOOLS = [
+    ("console_guide", "How to build and install an app for the user's 3DS/2DS. Read before writing one.", {}, []),
+    ("console_list", "List a folder on the console's SD card.", {"path": "Absolute path on the SD card, such as /3ds"}, ["path"]),
+    ("console_read", "Copy a file from the SD card into ./from-console/ in the working directory. The user approves it on the console.", {"path": "File on the SD card", "reason": "Plain-language purpose, shown to the user"}, ["path", "reason"]),
+    ("console_install", "Install or update a .3dsx app. The user approves it on the console.", {"file": "Built .3dsx in the working directory", "name": "App name: letters, digits, - and _", "reason": "What the app does, shown to the user"}, ["file", "name", "reason"]),
+    ("console_write", "Put a file on the SD card, inside /3ds, /Themes or /Splashes. An existing file is backed up. The user approves it on the console.", {"file": "File in the working directory", "path": "Where it goes on the SD card", "reason": "Plain-language purpose, shown to the user"}, ["file", "path", "reason"]),
+    ("console_delete", "Delete a file from the SD card. A backup is kept. The user approves it on the console.", {"path": "File on the SD card", "reason": "Plain-language purpose, shown to the user"}, ["path", "reason"]),
+]
+
+
+def mcp_main():
+    port, token = os.environ["CLAUDS_MCP"].split(":")
+    root = os.path.realpath(os.getcwd())
+
+    def op(op, path, reason="", data=b""):
+        with socket.create_connection(("127.0.0.1", int(port))) as s:
+            s.sendall(json.dumps({"token": token, "op": op, "path": path, "reason": reason, "data": base64.b64encode(data).decode()}).encode() + b"\n")
+            line = s.makefile("rb").readline()
+        r = json.loads(line) if line else {"ok": False, "data": base64.b64encode(b"The bridge didn't answer.").decode()}
+        return r["ok"], base64.b64decode(r["data"])
+
+    def local(p):
+        q = os.path.realpath(os.path.join(root, p))
+        if os.path.commonpath([root, q]) != root:
+            raise ValueError("The file must be inside the working directory.")
+        if os.path.getsize(q) > 11 << 20:
+            raise ValueError("Files over 11 MB can't be sent to the console.")
+        with open(q, "rb") as f:
+            return f.read()
+
+    def call(name, a):
+        if name == "console_guide":
+            return True, GUIDE
+        if name == "console_list":
+            ok, d = op("list", a["path"])
+            return ok, d.decode("utf-8", "replace") or "(empty)"
+        if name == "console_read":
+            ok, d = op("read", a["path"], a["reason"])
+            if not ok:
+                return ok, d.decode("utf-8", "replace")
+            os.makedirs(os.path.join(root, "from-console"), exist_ok=True)
+            b = re.sub(r"[^\w.\- ]", "_", os.path.basename(a["path"])).lstrip(".") or "file"
+            p, n = os.path.join(root, "from-console", b), 1
+            while os.path.exists(p):
+                n += 1
+                p = os.path.join(root, "from-console", "%d-%s" % (n, b))
+            with open(p, "wb") as f:
+                f.write(d)
+            return True, "Saved %d bytes to %s" % (len(d), os.path.relpath(p, root))
+        if name == "console_install":
+            d = local(a["file"])
+            if d[:4] != b"3DSX":
+                raise ValueError("That isn't a .3dsx file.")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", a["name"]):
+                raise ValueError("Use only letters, digits, - and _ in the name.")
+            ok, r = op("write", "/3ds/%s/%s.3dsx" % (a["name"], a["name"]), a["reason"], d)
+            return ok, r.decode("utf-8", "replace") + (" It's in the Homebrew Launcher now." if ok else "")
+        if name == "console_write":
+            ok, r = op("write", a["path"], a["reason"], local(a["file"]))
+            return ok, r.decode("utf-8", "replace")
+        if name == "console_delete":
+            ok, r = op("delete", a["path"], a["reason"])
+            return ok, r.decode("utf-8", "replace")
+        raise ValueError("Unknown tool")
+
+    for line in sys.stdin:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if "id" not in m:
+            continue
+        r = {"jsonrpc": "2.0", "id": m["id"]}
+        if m.get("method") == "initialize":
+            r["result"] = {"protocolVersion": m["params"].get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "clauds-console", "version": VERSION}}
+        elif m.get("method") == "tools/list":
+            r["result"] = {"tools": [{"name": n, "description": d, "inputSchema": {"type": "object", "properties": {k: {"type": "string", "description": v} for k, v in p.items()}, "required": q}} for n, d, p, q in TOOLS]}
+        elif m.get("method") == "tools/call":
+            try:
+                ok, t = call(m["params"]["name"], m["params"].get("arguments") or {})
+            except Exception as e:
+                ok, t = False, str(e) or repr(e)
+            r["result"] = {"content": [{"type": "text", "text": t}], "isError": not ok}
+        elif m.get("method") == "ping":
+            r["result"] = {}
+        else:
+            r["error"] = {"code": -32601, "message": "not supported"}
+        sys.stdout.write(json.dumps(r) + "\n")
+        sys.stdout.flush()
+
+
+# ---------------------------------------------------------------- claude.ai export
+def import_export(path):
+    """Reads a claude.ai data export. Returns how many chats were added or updated."""
+    path, blobs = os.path.expanduser(path), []
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as z:
+            for i in z.infolist():
+                if os.path.basename(i.filename) == "conversations.json" and i.file_size < 2 << 30:
+                    blobs.append(json.loads(z.read(i)))
+    else:
+        with open(path) as f:
+            blobs.append(json.load(f))
+    if not blobs:
+        sys.exit("There's no conversations.json in that file.")
+    n, d = 0, os.path.join(HOME, "chats")
+    os.makedirs(d, exist_ok=True)
+    for conv in (c for b in blobs for c in b):
+        msgs = []
+        for m in conv.get("chat_messages") or []:
+            t = "\n\n".join(x.get("text") or "" for x in m.get("content") or [] if x.get("type") == "text").strip() or (m.get("text") or "").strip()
+            for a in (m.get("attachments") or []) + (m.get("files") or []):
+                t += "\n(attached: %s)" % (a.get("file_name") or "a file")
+            if t.strip():
+                msgs.append(["u" if m.get("sender") == "human" else "a", t.strip()])
+        if not msgs or not conv.get("uuid"):
+            continue
+        cid = hashlib.sha256(conv["uuid"].encode()).hexdigest()[:16]
+        p = os.path.join(d, cid + ".json")
+        if os.path.exists(p):
+            with open(p) as f:
+                old = json.load(f)
+            if old.get("session"):  # already continued on the console, so leave it alone
+                continue
+        try:
+            up = time.mktime(time.strptime(conv.get("updated_at", "")[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
+        except ValueError:
+            up = time.time()
+        title = re.sub(r"\s+", " ", conv.get("name") or msgs[0][1])[:60]
+        with open(p, "w") as f:
+            json.dump(Chat({"id": cid, "title": title, "kind": "home", "msgs": msgs, "updated": up}).dump(), f, ensure_ascii=False)
+        n += 1
+    return n
+
+
+# ---------------------------------------------------------------- command line
+def find_sd():
+    roots = []
+    for base in ("/Volumes", "/media/" + os.environ.get("USER", ""), "/run/media/" + os.environ.get("USER", "")):
+        if os.path.isdir(base):
+            roots += [os.path.join(base, d) for d in os.listdir(base)]
+    if os.name == "nt":
+        roots += ["%s:\\" % c for c in "DEFGHIJKLMNOPQRSTUVWXYZ"]
+    return [r for r in roots if os.path.isdir(os.path.join(r, "Nintendo 3DS")) and not os.path.islink(r)]
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["mcp"]:
+        return mcp_main()
+    if a and a[0] in ("-h", "--help", "help"):
+        return print(__doc__)
+    cfg = Config()
+    if not a or a[0] in ("run", "--pair"):
+        os.umask(0o077)
+        try:
+            asyncio.run(_run(cfg))
+        except KeyboardInterrupt:
+            print("\nBridge stopped.")
+        return
+    if a[0] == "add" and len(a) == 2:
+        p = os.path.realpath(os.path.expanduser(a[1]))
+        if not os.path.isdir(p):
+            sys.exit("No such folder: " + p)
+        if p in (os.path.realpath(os.path.expanduser("~")), "/"):
+            sys.exit("Share a single project folder, not your whole home folder or disk.")
+        n = os.path.basename(p)
+        if cfg.d["projects"].get(n, p) != p:
+            n = "%s (%s)" % (n, os.path.basename(os.path.dirname(p)))
+        with cfg.change() as d:
+            d["projects"][n] = p
+        return print("Shared %s as \"%s\"." % (p, n))
+    if a[0] == "remove" and len(a) == 2:
+        with cfg.change() as d:
+            gone = d["projects"].pop(a[1], None)
+        return print("Removed." if gone else "No project has that name.")
+    if a[0] == "sync" and a[1:] in (["on"], ["off"]):
+        with cfg.change() as d:
+            d["sync"] = a[1] == "on"
+        return print("Other Claude Code sessions on this computer are now %s on the console." % ("shown" if a[1] == "on" else "hidden"))
+    if a[0] == "import" and len(a) == 2:
+        print("Imported %d chats into the Home tab. Restart the bridge if it's running." % import_export(a[1]))
+        return
+    if a[0] == "devices":
+        for i, d in enumerate(cfg.d["devices"], 1):
+            print("%d. %s, %s" % (i, d["name"], d["added"]))
+        return None if cfg.d["devices"] else print("No consoles are paired.")
+    if a[0] == "forget" and len(a) == 2 and a[1].isdigit():
+        with cfg.change() as d:
+            ok = 0 < int(a[1]) <= len(d["devices"]) and d["devices"].pop(int(a[1]) - 1)
+        return print("Unpaired. If it's connected, it's cut off within seconds." if ok else "No console has that number.")
+    if a[0] == "address" and len(a) == 2:
+        if not re.fullmatch(r"[A-Za-z0-9.-]+:\d{1,5}", a[1]):
+            sys.exit("Use host:port, like example.com:4747")
+        with cfg.change() as d:
+            if a[1] not in d["addresses"]:
+                d["addresses"].append(a[1])
+        return print("Added. Now update the SD card with: python3 clauds_bridge.py sd\nOr type it on the console: Settings, Bridge address.")
+    if a[0] == "config":
+        fd = os.open("config.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(cfg.console_config())
+        return print("Wrote config.txt. Copy it to /3ds/ClauDS/ on the SD card, and don't share it: it holds your key.")
+    if a[0] == "sd":
+        found = [a[1]] if len(a) > 1 else find_sd()
+        if len(found) != 1:
+            sys.exit("Couldn't find a single 3DS SD card. Put it in, or give its path: python3 clauds_bridge.py sd /Volumes/NAME")
+        d = os.path.join(found[0], "3ds", "ClauDS")
+        os.makedirs(d, exist_ok=True)
+        app = next((p for p in (os.path.join(HERE, n) for n in ("ClauDS.cia", "../ClauDS.cia", "../3ds/ClauDS.cia")) if os.path.exists(p)), None)
+        if app:
+            os.makedirs(os.path.join(found[0], "cias"), exist_ok=True)
+            shutil.copyfile(app, os.path.join(found[0], "cias", "ClauDS.cia"))
+        with open(os.path.join(d, "config.txt"), "w") as f:
+            f.write(cfg.console_config())
+        return print(("Copied ClauDS.cia to the cias folder: install it on the console with FBI. " if app else "ClauDS.cia wasn't found next to the bridge, so only the pairing was copied. ") + "Eject the card safely before you take it out.")
+    sys.exit(__doc__)
+
+
+async def _run(cfg):
+    await Bridge(cfg).run()
+
+
+if __name__ == "__main__":
+    main()
