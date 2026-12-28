@@ -1,16 +1,14 @@
-<p align="center"><img src="assets/icon-512.png" width="112" alt="ClauDS logo"></p>
-<h1 align="center">ClauDS</h1>
-<p align="center">Say it "Claudius". A pocket client for Claude Code on the Nintendo 3DS and 2DS family.</p>
+<p align="center"><img src="docs/img/social.png" alt="ClauDS: an unofficial Claude Code client for the 3DS, showing a chat and a permission request"></p>
 
-<p align="center"><img src="docs/img/screens.png" alt="Four ClauDS screens from an example session: a reply, a permission request, a question with answers, and talk mode"></p>
+<p align="center"><b>ClauDS</b> is pronounced <b>"Claudius"</b> (CLAW-dee-us)</p>
 
-<p align="center"><a href="https://github.com/aaronyaml/clauds/releases/latest"><b>Download</b></a> · <a href="#set-up">Set up</a> · <a href="#controls">Controls</a> · <a href="#security">Security</a> · <a href="#if-something-goes-wrong">Help</a></p>
+<p align="center"><a href="https://github.com/aaronyaml/ClauDS/releases/latest"><b>Download</b></a> · <a href="#set-up">Set up</a> · <a href="#controls">Controls</a> · <a href="#security">Security</a> · <a href="#if-something-goes-wrong">Help</a></p>
 
 Chat, talk out loud, take photos, and run real coding sessions from a handheld. The top screen is for reading and the bottom one is for doing.
 
 **Unofficial.** Not made, endorsed or supported by Anthropic or Nintendo. It uses your own Claude plan through Claude Code, so you don't need an API key.
 
-**Early days.** It installs and connects on a New 2DS XL, but most testing so far has been in an emulator. Expect rough edges, and please [report them](https://github.com/aaronyaml/clauds/issues).
+**Early days.** It installs and connects on a New 2DS XL, but most testing so far has been in an emulator. Expect rough edges, and please [report them](https://github.com/aaronyaml/ClauDS/issues).
 
 How it fits together:
 
@@ -36,7 +34,7 @@ How it fits together:
 
 ## Set up
 
-Get `ClauDS.cia` from the [latest release](https://github.com/aaronyaml/clauds/releases/latest), and this repository with **Code > Download ZIP** or `git clone https://github.com/aaronyaml/clauds`.
+Get `ClauDS.cia` from the [latest release](https://github.com/aaronyaml/ClauDS/releases/latest), and this repository with **Code > Download ZIP** or `git clone https://github.com/aaronyaml/ClauDS`.
 
 1. **App:** copy `ClauDS.cia` to `/cias/` on the SD card, open FBI on the console, then go to SD > cias > ClauDS.cia > *Install and delete CIA*. ClauDS appears on the HOME Menu. (Prefer the Homebrew Launcher? Copy `ClauDS.3dsx` to `/3ds/ClauDS/` instead.)
 2. **Bridge:** on a Mac, run `bash bridge/start-mac.command` in Terminal. It sets itself up the first time. Elsewhere, run `python3 bridge/clauds_bridge.py`, and `pip install pillow faster-whisper` first if you want pictures and voice input.
@@ -64,7 +62,7 @@ To update, install the new `ClauDS.cia` over the old one, get the new repository
 | **D-pad, Circle Pad** | Scroll | Scroll | Move | Scroll |
 | **D-pad left** | Open or fold tool steps | | | |
 
-START quits from the main list.
+In the main list, X switches between Home and Code, Y deletes the selected Home chat (it asks first), and START quits.
 
 Commands and file reads are summed up in one line, like "Read a file, ran 5 commands". D-pad left opens them. They start folded each time you open the app. The console's battery is shown at the top right.
 

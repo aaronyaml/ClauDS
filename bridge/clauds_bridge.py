@@ -17,7 +17,7 @@ Uses whatever login Claude Code already has. Each person should run their own br
 """
 import array, asyncio, contextlib, base64, hashlib, hmac, io, ipaddress, json, os, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, wave, zipfile
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 HOME = os.path.expanduser(os.environ.get("CLAUDS_HOME", "~/.clauds"))
 MAX_FRAME = 12 << 20
 IMG_W, IMG_H = 384, 210
@@ -339,6 +339,7 @@ class Chat:
         self.asks = {}      # id -> (frame type, fields, future)
         self.voice = False
         self.stopping = False
+        self.gone = False   # deleted, so late events must not save it again
 
     def dump(self):
         return {k: getattr(self, k) for k in ("id", "title", "kind", "project", "session", "model", "mode", "effort", "updated", "linked", "cwd", "msgs")}
@@ -592,6 +593,8 @@ class Bridge:
             self.send(typ, *f, raw=raw)
 
     def save(self, c):
+        if c.gone:
+            return
         if c.linked:  # Claude Code keeps the transcript; ClauDS doesn't store a second copy
             return
         c.updated = time.time()
@@ -731,6 +734,9 @@ class Bridge:
         try:
             if not c.proc or c.proc.returncode is not None:
                 await self.start(c)
+            if c.gone:  # deleted while Claude Code was starting
+                await self.kill(c)
+                return
             self.write(c, {"type": "user", "message": {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(p).decode()}} for p in photos] + [{"type": "text", "text": ("[voice] " if voice else "") + text}]}, "parent_tool_use_id": None, "session_id": c.session or ""})
             await c.proc.stdin.drain()
         except Exception as e:
@@ -936,12 +942,39 @@ class Bridge:
         except Exception as e:
             self.add(c, "n", "Couldn't read that picture: %s" % type(e).__name__)
             return
+        if c.gone:
+            return
         i = secrets.token_hex(8)
         with open(os.path.join(self.imgs, i), "wb") as f:
             f.write(px)
         c.msgs.append(["i", "%s %d %d %s" % (i, w, h, alt)])
         self.save(c)
         self.to(c, "i", c.msgs[-1][1])
+
+    async def delete(self, c):
+        """Removes a Home chat for good: the chat, its pictures and the transcript Claude Code kept of it."""
+        c.gone, c.queue = True, []
+        for _, _, fut in list(c.asks.values()):
+            if not fut.done():
+                fut.set_result(None)
+        p = c.proc
+        if p and p.returncode is None and c.running:
+            p.kill()
+        await self.kill(c)
+        if p:
+            await p.wait()  # it mustn't write to the transcript after that's gone
+        self.chats.pop(c.id, None)
+        if self.open_id == c.id:
+            self.hush()
+            self.open_id = None
+        old = [os.path.join(self.dir, c.id + ".json")] + [os.path.join(self.imgs, t[:16]) for r, t in c.msgs if r == "i" and re.fullmatch(r"[0-9a-f]{16}", t[:16])]
+        if c.session and re.fullmatch(r"[0-9a-f-]{36}", c.session) and os.path.isdir(self.sync.root):
+            for e in os.scandir(self.sync.root):
+                old.append(os.path.join(e.path, c.session + ".jsonl"))
+                shutil.rmtree(os.path.join(e.path, c.session), ignore_errors=True)
+        for p in old:
+            with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                os.unlink(p)
 
     # ---- speech
     def hush(self):
@@ -1026,6 +1059,16 @@ class Bridge:
             self.open_id = None
             if f[0] in self.chats:
                 self.send_chat(self.chats[f[0]])
+        elif typ == "D":  # only Home chats: code sessions belong to Claude Code and the project
+            d = self.chats.get(f[0])
+            if d and d.kind == "home" and not d.linked:
+                try:
+                    await self.delete(d)
+                    self.send("E", "Chat deleted")
+                except OSError as e:
+                    log("couldn't delete a chat:", e)
+                    self.send("E", "Couldn't delete all of that chat")
+            self.send_list("home")
         elif typ == "S" and c:
             self.submit(c, f[0])
         elif typ == "X" and c:

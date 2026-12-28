@@ -155,4 +155,33 @@ async def net():
     srv.close()
 
 asyncio.run(net())
+
+
+async def deleting():
+    b_home, sid = os.environ["CLAUDS_HOME"], "11111111-2222-3333-4444-555555555555"
+    os.environ["CLAUDE_CONFIG_DIR"] = T + "/cc"
+    os.makedirs(T + "/cc/projects/x", exist_ok=True)
+    keep, log_ = T + "/cc/projects/x/99999999-2222-3333-4444-555555555555.jsonl", T + "/cc/projects/x/" + sid + ".jsonl"
+    open(keep, "w").close(), open(log_, "w").close()
+    br = b.Bridge(b.Config())
+    img = os.path.join(br.imgs, "ab" * 8)
+    open(img, "w").close()
+    a = br.chats["a" * 16] = b.Chat({"id": "a" * 16, "title": "A", "kind": "home", "session": sid, "msgs": [["u", "hi"], ["i", "ab" * 8 + " 1 1 x"]]})
+    z = br.chats["b" * 16] = b.Chat({"id": "b" * 16, "title": "B", "kind": "home"})
+    k = br.chats["c" * 16] = b.Chat({"id": "c" * 16, "title": "C", "kind": "code"})
+    for c in (a, z, k):
+        br.save(c)
+    f = lambda c: os.path.exists(os.path.join(br.dir, c.id + ".json"))
+    for bad in ("c" * 16, "../../x", "", "nope"):
+        await br.handle("D", bad.encode())
+    ok(f(a) and f(z) and f(k) and len(br.chats) == 3, "only Home chats can be deleted")
+    await br.handle("D", b"a" * 16)
+    ok(not f(a) and a.id not in br.chats, "a deleted chat is gone")
+    ok(not os.path.exists(img) and not os.path.exists(log_), "so are its pictures and transcript")
+    ok(f(z) and f(k) and os.path.exists(keep), "everything else is left alone")
+    br.add(a, "a", "late reply")
+    ok(not f(a), "a late reply doesn't bring it back")
+    ok(a.id not in b.Bridge(b.Config()).chats, "it stays gone after a restart")
+
+asyncio.run(deleting())
 print("All %d checks passed." % n)

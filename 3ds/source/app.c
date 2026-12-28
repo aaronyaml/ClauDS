@@ -419,7 +419,14 @@ static void draw_connect(void) {
     gfx_text_center(B, &font_ui, 0, 220, 320, DIM, "START to quit");
 }
 #define ROW 40
+static char del_id[40], del_title[80]; /* the chat you're being asked about deleting */
+static void draw_delete(void) {
+    top_bar("Delete this chat?", net_state == NET_READY ? "" : "Reconnecting" ELL); gfx_text_fit(T, &font_title, 12, 52, 376, INK, del_title);
+    static Doc d; const char *t = "It goes for good, with its pictures, from this console and your computer. Nothing changes on claude.ai."; doc_layout(&d, t, DOC_UI, 370); doc_draw(T, &d, t, 12, 94, 370);
+    button(20, 62, 280, 56, "Delete", "A", 1); button(20, 128, 280, 56, "Keep it", "B", 0);
+}
 static void draw_list(void) {
+    if (del_id[0]) { draw_delete(); return; }
     top_bar(tab ? "Code" : "Home", net_state == NET_READY ? bridge_name : "Reconnecting" ELL);
     if (sel > 0 && sel <= nitem) {
         Item *i = items + sel - 1; gfx_text_fit(T, &font_title, 12, 32, 376, INK, i->title); gfx_text_fit(T, &font_ui, 12, 68, 376, DIM, i->sub);
@@ -439,7 +446,7 @@ static void draw_list(void) {
         Item *i = items + k - 1; gfx_text_fit(B, &font_ui_b, 20, y + 3, i->running ? 200 : 276, INK, i->title); gfx_text_fit(B, &font_ui, 20, y + 20, 276, DIM, i->sub);
         if (i->running) gfx_text(B, &font_ui, 250, y + 4, BLUE, "Working", -1);
     }
-    gfx_noclip(B); gfx_text_center(B, &font_ui, 0, 219, 320, DIM, !list_loaded ? "Loading" ELL : "A open    X switch tab    START quit");
+    gfx_noclip(B); gfx_text_center(B, &font_ui, 0, 219, 320, DIM, !list_loaded ? "Loading" ELL : !tab && sel > 0 ? "A open    Y delete    X switch tab    START quit" : "A open    X switch tab    START quit");
 }
 static void draw_projects(void) {
     top_bar("New code session", bridge_name); gfx_text(T, &font_title, 12, 60, INK, "Which project?", -1);
@@ -478,7 +485,7 @@ static void draw_settings(void) {
     if (set_sel < 3) { const Opt *o = OPT + set_sel; int i = opt_i(o); name = o->name; val = o->label[i]; help = o->help[i]; }
     gfx_text(T, &font_ui, 14, 46, DIM, name, -1); gfx_text_fit(T, set_sel < 4 ? &font_title : &font_serif_b, 14, 62, 372, INK, val); doc_layout(&d, help, DOC_MARKDOWN, 372); doc_draw(T, &d, help, 14, 104, 372);
     if (!set_sel && !chat_code) gfx_text(T, &font_ui, 14, 160, DIM, "Modes only matter in Code. Home can't change files.", -1);
-    gfx_text(T, &font_ui, 14, 216, DIM, "ClauDS 0.1.3, unofficial. SD card changes always ask, in every mode.", -1);
+    gfx_text(T, &font_ui, 14, 216, DIM, "ClauDS 0.1.4, unofficial. SD card changes always ask, in every mode.", -1);
     for (int k = 0; k < 5; k++) { int y = 6 + k * 41, on = k == set_sel; gfx_rrect(B, 8, y, 304, 37, 10, on ? INK : SURF); Color f = on ? BG : INK; const char *v = k < 3 ? OPT[k].label[opt_i(OPT + k)] : k == 3 ? show_steps ? "Shown" : "Summed up" : "Change" ELL;
         gfx_text(B, &font_ui_b, 20, y + 10, f, k < 3 ? OPT[k].name : k == 3 ? "Tool steps" : "Bridge address", -1); gfx_text(B, &font_ui, 296 - gfx_textw(&font_ui, v, -1), y + 11, f, v, -1); }
     gfx_text_center(B, &font_ui, 0, 219, 320, DIM, "Up / Down choose    X or A change    B done");
@@ -631,6 +638,12 @@ static void input(const Input *in) {
         else if ((in->down & K_A) || pressed_y(in, 20, 20, 280, 72)) scan_open(); else if (found_host[0] && ((in->down & K_Y) || pressed_y(in, 20, 102, 280, 46))) start_pair(found_host, found_port); else if ((in->down & K_X) || pressed_y(in, 20, found_host[0] ? 158 : 102, 280, 46)) edit_host();
         break;
     case S_LIST: {
+        if (del_id[0]) {
+            if ((in->down & K_B) || pressed_y(in, 20, 128, 280, 56)) { del_id[0] = 0; app_dirty = 1; }
+            else if ((in->down & K_A) || pressed_y(in, 20, 62, 280, 56)) { if (net_state != NET_READY) toast("Not connected yet"); else { net_sendf('D', 1, del_id); del_id[0] = 0; } app_dirty = 1; }
+            break;
+        }
+        if ((in->down & K_Y) && !tab && sel > 0 && sel <= nitem) { snprintf(del_id, sizeof del_id, "%s", items[sel-1].id); snprintf(del_title, sizeof del_title, "%s", items[sel-1].title); app_dirty = 1; break; }
         int nt = tab; if (in->down & K_X) nt = !tab; if (in->down & (K_L | K_LEFT)) nt = 0; if (in->down & (K_R | K_RIGHT)) nt = 1; if (pressed_y(in, 8, 4, 152, 36)) nt = 0; if (pressed_y(in, 160, 4, 152, 36)) nt = 1;
         if (nt != tab) { tab = nt; sel = list_scroll = nitem = list_loaded = 0; ask_list(); app_dirty = 1; break; }
         list_nav(in, nitem + 1); int k = touch_row(in, 46, nitem + 1); if (k >= 0) sel = k; if (in->down & K_A) k = sel; if (k < 0) break;

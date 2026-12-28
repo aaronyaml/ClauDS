@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4
+
+- Delete chats in the Home tab: select one and press Y.
+- The HOME Menu name is now just ClauDS.
+
 ## 0.1.3
 
 - Commands and file reads are summed up in one line. D-pad left opens them.

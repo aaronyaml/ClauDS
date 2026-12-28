@@ -186,7 +186,7 @@ endif
 #---------------------------------------------------------------------------------
 cia: all
 	@bannertool makebanner -i banner.png -a banner.wav -o $(BUILD)/banner.bnr
-	@bannertool makesmdh -s "$(APP_TITLE)" -l "ClauDS: pocket client for Claude Code (unofficial)" -p "$(APP_AUTHOR)" -i icon.png -f visible,nosavebackups -r regionfree -o $(BUILD)/icon.icn
+	@bannertool makesmdh -s "$(APP_TITLE)" -l "$(APP_TITLE)" -p "$(APP_AUTHOR)" -i icon.png -f visible,nosavebackups -r regionfree -o $(BUILD)/icon.icn
 	@$(PREFIX)strip $(TARGET).elf -o $(BUILD)/cia.elf
 	@makerom -f cia -o $(TARGET).cia -elf $(BUILD)/cia.elf -rsf app.rsf -icon $(BUILD)/icon.icn -banner $(BUILD)/banner.bnr -exefslogo -target t
 	@echo built ... $(TARGET).cia
