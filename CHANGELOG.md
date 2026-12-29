@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- Updates come from GitHub. The bridge notices a new release while it's running, and asks in its window and on the console. Updating from the console updates both. Updating from the window updates the bridge, then the console offers its own.
+- Type `u` in the bridge window to check for an update right away.
+
 ## 0.1.9
 
 - Claude's desktop app can send your claude.ai chats to the Home tab: tell it "Send my recent chats to ClauDS".

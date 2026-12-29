@@ -16,8 +16,8 @@ Canvas app_top = {400, 240, top_px, 0, 0, 400, 240}, app_bot = {320, 240, bot_px
 int app_dirty = 1;
 #define T (&app_top)
 #define B (&app_bot)
-#define VERSION "0.1.9"
-#define BUILD "9" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
+#define VERSION "0.2.0"
+#define BUILD "10" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
 #define OWN_TITLE 0x000400000FC1D500ull
 #define ELL "\xe2\x80\xa6"
 
@@ -288,7 +288,7 @@ static void file_request(char *d, size_t n) { /* id, op, path, reason, data... *
         Card *c = card_new(C_FILE, id, d, n); if (!c) { file_say(id, 0, "Too many requests are already waiting."); return; }
         char a[24]; human(a, sizeof a, dn); snprintf(c->op, sizeof c->op, "update"); c->path = c->buf + (path - d); c->data = c->buf + (data - d); c->dn = dn; c->title = "Update ClauDS?";
         if (!(c->body = malloc(400))) { card_pop(); return; }
-        snprintf(c->body, 400, "Your computer has version %.20s. This console has " VERSION ".\n\nIt installs over this one, then ClauDS starts again. Your pairing is kept.\n\nSize: %s", c->path, a);
+        snprintf(c->body, 400, "Version %.20s is ready. This console has " VERSION ".\n\nIt installs over this one, then ClauDS starts again. Your pairing is kept.%s%.100s\n\nSize: %s", c->path, *why ? "\n\n" : "", why, a);
         c->detail = c->body; doc_layout(&c->doc, c->body, DOC_UI, 372); return;
     }
     int w = !strcmp(op, "write"), del = !strcmp(op, "delete"), rd = !strcmp(op, "read");
@@ -576,13 +576,14 @@ static void draw_card(void) {
     if (job) { draw_job(); return; }
     Card *c = cards; gfx_rect(T, 0, 0, 400, 240, BG); gfx_rect(B, 0, 0, 320, 240, BG); char more[24] = ""; if (ncard > 1) snprintf(more, sizeof more, "%d more waiting", ncard - 1);
     if (c->kind != C_QUESTION) {
+        int up = c->kind == C_FILE && !strcmp(c->op, "update");
         top_bar(c->title, more); int max = c->doc.h + 12 - 216; if (max < 0) max = 0; if (card_scroll > max) card_scroll = max;
         gfx_clip(T, 0, 23, 400, 217); doc_draw(T, &c->doc, c->detail, 12, 30 - card_scroll, 372); gfx_noclip(T); draw_scrollbar(c->doc.h + 12, 216, 23, card_scroll);
-        gfx_text_center(B, &font_ui_b, 0, 22, 320, INK, "Claude needs your OK"); 
+        gfx_text_center(B, &font_ui_b, 0, 22, 320, INK, up ? "A new version of ClauDS" : "Claude needs your OK");
         char l[200]; snprintf(l, sizeof l, "%s", c->kind == C_PERMIT ? c->detail : c->path); l[strcspn(l, "\n")] = 0; const char *v = l; int lw = gfx_textw(&font_mono, l, -1); /* the command or file, at a glance */
         if (*l == '/' && lw > 288) { while (*v && gfx_textw(&font_mono, v, -1) > 280) { v++; while ((*v & 0xc0) == 0x80) v++; } char u[210]; snprintf(u, sizeof u, ELL "%s", v); gfx_text_center(B, &font_mono, 0, 44, 320, DIM, u); } /* a path matters most at its end */
         else gfx_text_fit(B, &font_mono, lw < 288 ? 160 - lw / 2 : 16, 44, 288, DIM, l);
-        button(20, 74, 280, 56, "Allow", "A", 1); button(20, 140, 280, 56, "Don't allow", "B", 0);
+        button(20, 74, 280, 56, up ? "Update" : "Allow", "A", 1); button(20, 140, 280, 56, up ? "Not now" : "Don't allow", "B", 0);
         gfx_text_center(B, &font_ui, 0, 212, 320, DIM, max && card_scroll < max ? "X or scroll to see the rest" : "The top screen shows exactly what it will do");
         return;
     }

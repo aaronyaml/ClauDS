@@ -250,6 +250,80 @@ def updating():
 updating()
 
 
+def fake_app(build):
+    d = bytearray(0x2020 + 32 + 0x1E0 + 4096)  # a CIA's header and title, with nothing in it
+    b.struct.pack_into("<IHHII", d, 0, 0x2020, 0, 0, 0, 0)
+    o = (0x2020 + 63) & ~63
+    b.struct.pack_into(">Q", d, o + 0x18C, 0x000400000FC1D500)
+    b.struct.pack_into(">H", d, o + 0x1DC, build << 10)
+    return bytes(d)
+
+
+def updates():
+    import io, shutil, zipfile
+    def pack(ver, inside=None, build=40):
+        f = io.BytesIO()
+        with zipfile.ZipFile(f, "w") as z:
+            for name, d in {"clauds_bridge.py": 'VERSION = "%s"\n' % (inside or ver), "qrcodegen.py": "new", "start-mac.command": "new", "ClauDS.cia": fake_app(build), "../evil": "x"}.items():
+                z.writestr(name, d)
+        return f.getvalue()
+    def refused(f, *a):
+        try:
+            f(*a)
+        except (ValueError, RuntimeError, SyntaxError):
+            return True
+    ok(b.version_of("v0.10.0") > b.version_of("0.9.9") > b.version_of("junk"), "versions compare by number")
+    good = b.unpack_update("9.0.0", pack("9.0.0"))
+    ok(sorted(good) == sorted(b.PARTS) and b.cia_build(good["ClauDS.cia"]) == 40, "only the bridge's own files are taken from an update")
+    ok(refused(b.unpack_update, "9.0.0", pack("9.0.0", "8.0.0")) and refused(b.unpack_update, "9.0.0", pack("9.0.0", build=0)), "a mixed-up release is refused")
+    keep = b.download, b.HERE, b.SOURCE
+    b.download = lambda url, most=0: b"data"
+    a = lambda url, dig: {"f": {"browser_download_url": url, "digest": dig}}
+    dig = "sha256:" + hashlib.sha256(b"data").hexdigest()
+    ok(b.release_file(a(b.DOWNLOADS + "v9/f", dig), "f") == b"data" and refused(b.release_file, a(b.DOWNLOADS + "v9/f", "sha256:0"), "f") and refused(b.release_file, a(b.DOWNLOADS + "v9/f", None), "f") and refused(b.release_file, a("https://example.com/f", dig), "f"), "downloads need the right place and checksum")
+
+    def folder(name):
+        d = T + "/" + name + "/bridge"
+        os.makedirs(d)
+        for n in b.PARTS:
+            with open(d + "/" + n, "w") as f:
+                f.write("old")
+        return d
+    read = lambda n: open(os.path.join(b.HERE, n), "rb").read()
+    b.HERE = folder("zip")
+    os.chmod(b.HERE + "/start-mac.command", 0o755)
+    b.apply_update("9.0.0", good)
+    ok(all(read(n) == good[n] for n in b.PARTS) and os.access(b.HERE + "/start-mac.command", os.X_OK) and open(b.HOME + "/previous-bridge/qrcodegen.py").read() == "old", "a downloaded copy is updated and the old files are kept")
+
+    up, sh = T + "/upstream", lambda d, *a: subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *a], check=True, capture_output=True)
+    folder("upstream")
+    os.remove(up + "/bridge/ClauDS.cia")
+    sh(up, "init", "-q")
+    sh(up, "add", ".")
+    sh(up, "commit", "-qm", "1")
+    for d in ("clean", "dirty", "ahead"):
+        sh(T, "clone", "-q", up, d)
+    with open(up + "/bridge/clauds_bridge.py", "wb") as f:
+        f.write(good["clauds_bridge.py"])
+    sh(up, "commit", "-qam", "2")
+    sh(up, "tag", "v9.0.0")
+    b.SOURCE = up
+    b.HERE = T + "/clean/bridge"
+    b.apply_update("9.0.0", good)
+    ok(read("clauds_bridge.py") == good["clauds_bridge.py"] and read("ClauDS.cia") == good["ClauDS.cia"] and b.plan_update("9.0.0") == (None, ""), "a git clone moves to the release")
+    b.HERE = T + "/dirty/bridge"
+    with open(b.HERE + "/qrcodegen.py", "w") as f:
+        f.write("mine")
+    ok(refused(b.apply_update, "9.0.0", good) and read("qrcodegen.py") == b"mine" and read("clauds_bridge.py") == b"old", "changes in a git clone are never overwritten")
+    b.HERE = T + "/ahead/bridge"
+    with open(b.HERE + "/qrcodegen.py", "w") as f:
+        f.write("mine")
+    sh(T + "/ahead", "commit", "-qam", "mine")
+    ok(refused(b.apply_update, "9.0.0", good) and read("clauds_bridge.py") == b"old", "commits in a git clone are left alone")
+    b.download, b.HERE, b.SOURCE = keep
+updates()
+
+
 def importing():
     import json, zipfile
     msg = lambda who, t: {"sender": who, "text": t, "content": [{"type": "text", "text": t}]}

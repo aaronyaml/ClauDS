@@ -7,6 +7,7 @@
   python3 clauds_bridge.py sync on|off     show all this computer's Claude Code projects and sessions on the console
   python3 clauds_bridge.py import <file>   bring in chats and projects from a claude.ai data export (.zip or folder)
   python3 clauds_bridge.py desktop on|off  let Claude's desktop app send claude.ai chats to the Home tab when you ask it to
+  python3 clauds_bridge.py updates on|off  check GitHub for new versions while the bridge runs (on to begin with)
   python3 clauds_bridge.py setup           asks about both, and looks for an export in Downloads
   python3 clauds_bridge.py devices         list paired consoles
   python3 clauds_bridge.py forget <number> unpair one
@@ -17,9 +18,9 @@
 Only the standard library is required. Pillow (images) and faster-whisper (voice) are optional.
 Uses whatever login Claude Code already has. Each person should run their own bridge.
 """
-import array, asyncio, calendar, contextlib, base64, hashlib, hmac, io, ipaddress, json, math, os, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, wave, zipfile
+import array, asyncio, calendar, contextlib, base64, hashlib, hmac, io, ipaddress, json, math, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, wave, zipfile
 
-VERSION = "0.1.9"
+VERSION = "0.2.0"
 HOME = os.path.expanduser(os.environ.get("CLAUDS_HOME", "~/.clauds"))
 MAX_FRAME = 12 << 20
 IMG_W, IMG_H = 384, 210
@@ -33,7 +34,7 @@ def log(*a):
 # ---------------------------------------------------------------- settings
 class Config:
     """Settings in ~/.clauds/config.json. Every change re-reads the file first, so the commands work while the bridge runs."""
-    DEFAULTS = {"port": 4747, "projects": {}, "addresses": [], "devices": [], "sync": False, "asked_all": False, "last_import": 0, "auto_import": False, "asked_desktop": False, "desktop": False, "whisper_model": "base.en", "voice": ""}
+    DEFAULTS = {"port": 4747, "projects": {}, "addresses": [], "devices": [], "sync": False, "asked_all": False, "last_import": 0, "auto_import": False, "asked_desktop": False, "desktop": False, "updates": True, "whisper_model": "base.en", "voice": ""}
 
     def __init__(self):
         os.makedirs(HOME, exist_ok=True)
@@ -88,6 +89,126 @@ def cia_build(d):
         return ver >> 10 if title == 0x000400000FC1D500 else 0
     except struct.error:
         return 0
+
+
+# ---------------------------------------------------------------- updates from GitHub releases
+RELEASES = "https://api.github.com/repos/aaronyaml/ClauDS/releases/latest"
+DOWNLOADS = "https://github.com/aaronyaml/ClauDS/releases/download/"
+SOURCE = "https://github.com/aaronyaml/ClauDS.git"
+UPDATE_EVERY = 600  # seconds
+PARTS = ("qrcodegen.py", "start-mac.command", "ClauDS.cia", "clauds_bridge.py")  # what's in ClauDS-bridge.zip
+
+
+def version_of(s):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(s))
+    return tuple(map(int, m.groups())) if m else ()
+
+
+def download(url, most=20 << 20):
+    ctx = ssl.create_default_context()
+    if not ctx.cert_store_stats()["x509_ca"] and os.path.exists("/etc/ssl/cert.pem"):  # some Mac Pythons come without certificates
+        ctx.load_verify_locations("/etc/ssl/cert.pem")
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ClauDS"}), timeout=30, context=ctx) as r:
+        d = r.read(most + 1)
+    if len(d) > most:
+        raise ValueError("the download is too big")
+    return d
+
+
+def latest_release():
+    """The newest published release: (version, its files by name)."""
+    d = json.loads(download(RELEASES))
+    return str(d["tag_name"]).lstrip("v"), {a["name"]: a for a in d["assets"]}
+
+
+def release_file(assets, name):
+    a = assets.get(name)
+    if not a or not a["browser_download_url"].startswith(DOWNLOADS):
+        raise ValueError("the release has no " + name)
+    d = download(a["browser_download_url"])
+    if a.get("digest") != "sha256:" + hashlib.sha256(d).hexdigest():
+        raise ValueError(name + " doesn't match its checksum")
+    return d
+
+
+def unpack_update(version, d):
+    """The new bridge files, checked before anything is replaced."""
+    with zipfile.ZipFile(io.BytesIO(d)) as z:
+        if sum(i.file_size for i in z.infolist()) > 40 << 20:
+            raise ValueError("the update is too big")
+        files = {n: z.read(n) for n in PARTS}
+    main = files["clauds_bridge.py"].decode()
+    if 'VERSION = "%s"\n' % version not in main or not cia_build(files["ClauDS.cia"]):
+        raise ValueError("the release's files don't belong together")
+    compile(main, "clauds_bridge.py", "exec")
+    return files
+
+
+def git(*a):
+    r = subprocess.run(["git", "-C", HERE, *a], capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    return r.returncode == 0, (r.stdout if r.returncode == 0 else r.stderr).strip()
+
+
+def is_checkout():
+    return os.path.exists(os.path.join(os.path.dirname(HERE), ".git"))
+
+
+def plan_update(version):
+    """How this copy can be updated: (commit to move to or None, why it can't be or "")."""
+    if not all(os.access(p, os.W_OK) for p in [HERE] + [os.path.join(HERE, n) for n in PARTS if os.path.exists(os.path.join(HERE, n))]):
+        return None, "the bridge isn't allowed to change its own folder"
+    if not is_checkout():
+        return None, ""
+    try:
+        good, m = git("fetch", "-q", SOURCE, "refs/tags/v" + version)
+        if not good:
+            return None, "git couldn't fetch it (%s)" % m[-120:]
+        commit = git("rev-parse", "FETCH_HEAD^{commit}")[1]
+        if git("merge-base", "--is-ancestor", commit, "HEAD")[0]:
+            return None, ""  # already pulled, so only a restart is missing
+        if git("status", "--porcelain", "--untracked-files=no")[1]:
+            return None, "this git folder has changes that aren't committed"
+        if not git("merge-base", "--is-ancestor", "HEAD", commit)[0]:
+            return None, "this git folder has commits of its own"
+        return commit, ""
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, "git didn't work (%s)" % e
+
+
+def put_file(name, d):
+    p = os.path.join(HERE, name)
+    with open(p + ".new", "wb") as f:
+        f.write(d)
+    os.chmod(p + ".new", os.stat(p).st_mode & 0o777 if os.path.exists(p) else 0o755 if name.endswith(".command") else 0o644)
+    os.replace(p + ".new", p)
+
+
+def apply_update(version, files):
+    """Puts the new bridge in place. A git checkout is only ever moved forward, and never over someone's changes."""
+    commit, why = plan_update(version)  # again: the folder may have changed since it was offered
+    if why:
+        raise RuntimeError(why)
+    if is_checkout():
+        if commit:
+            good, m = git("merge", "-q", "--ff-only", commit)
+            if not good:
+                raise RuntimeError("git said: " + m[-200:])
+        put_file("ClauDS.cia", files["ClauDS.cia"])  # git doesn't carry it
+        return
+    old = os.path.join(HOME, "previous-bridge")
+    os.makedirs(old, exist_ok=True)
+    for n in PARTS:
+        if os.path.exists(os.path.join(HERE, n)):
+            shutil.copy2(os.path.join(HERE, n), os.path.join(old, n))
+    for n in PARTS:
+        put_file(n, files[n])
+
+
+def bundled_app():
+    with contextlib.suppress(OSError):
+        with open(os.path.join(HERE, "ClauDS.cia"), "rb") as f:
+            return f.read()
+    return b""
 
 
 def lan_ip():
@@ -616,6 +737,7 @@ class Bridge:
         with contextlib.suppress(OSError):
             os.unlink(os.path.join(HOME, "pair.html"))  # left by an early version
         self.fileops, self.nid, self.no_update = {}, 0, 0
+        self.update, self.updating, self.offering, self.build, self.checked_app, self.servers = None, False, None, None, False, ()
         self.tts_q, self.tts_buf, self.tts_gen = asyncio.Queue(), "", 0
         self.mcp_token, self.mcp_port = secrets.token_hex(16), 0
         self.claude = os.environ.get("CLAUDS_CLAUDE") or shutil.which("claude") or next((p for p in (os.path.expanduser("~/.local/bin/claude"), os.path.expanduser("~/.claude/local/claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude") if os.path.exists(p)), None)
@@ -1120,8 +1242,8 @@ class Bridge:
         c = self.chats.get(self.open_id)
         if typ == "H":
             self.send("I", socket.gethostname().split(".")[0], "1" if self.voice.stt else "0", "1" if self.voice.tts else "0", len(home_projects()))
-            if len(f) > 2 and f[1].isdigit() and f[2] == "cia":
-                asyncio.create_task(self.offer_update(int(f[1])))
+            self.build = int(f[1]) if len(f) > 2 and f[1].isdigit() and f[2] == "cia" else None
+            asyncio.create_task(self.offer_update())
         elif typ == "K":
             self.send("k")
         elif typ == "L":
@@ -1240,7 +1362,7 @@ class Bridge:
                 self.link.send("D")
                 await asyncio.wait_for(self.link.w.drain(), 2)
             self.link.w.close()
-        self.link, self.open_id = link, None
+        self.link, self.open_id, self.build = link, None, None
         log("console connected from", who)
         try:
             while True:
@@ -1314,12 +1436,16 @@ class Bridge:
             self.pair_answer.set_result(line in ("y", "yes"))
         elif line == "p":
             self.open_pairing()
+        elif line == "u" or line in ("y", "yes") and self.update:
+            asyncio.create_task(self.ask_updates() if line == "u" else self.install_update() if not self.update["why"] else self.ask_updates())
+        elif line in ("n", "no") and self.update:
+            print("OK. Type u whenever you want to update.", flush=True)
         elif line == "i":
             with self.cfg.change() as d:
                 d["auto_import"] = True
             print("OK. Exports in Downloads come in within a minute.", flush=True)
         elif line:
-            print("Type p to pair a console, i to bring in claude.ai exports from Downloads, or press Ctrl-C to stop.", flush=True)
+            print("Type p to pair a console, u to update ClauDS, i to bring in claude.ai exports from Downloads, or press Ctrl-C to stop.", flush=True)
 
     def close_pairing(self):
         self.pair_until, self.qr_key = 0, None
@@ -1446,19 +1572,107 @@ class Bridge:
         self.send("f", i, op, path, reason, raw=data)
         return await fut
 
-    async def offer_update(self, build):
-        """Offers the console the app that came with this bridge, if it's newer. The console asks before it installs."""
-        d = b""
-        with contextlib.suppress(OSError):
-            with open(os.path.join(HERE, "ClauDS.cia"), "rb") as f:
-                d = f.read()
-        new = cia_build(d)
-        if new <= build or new == self.no_update:
+    async def offer_update(self):
+        """Offers the console a newer app: from a waiting update, or else the one that came with this bridge. The console asks before it installs."""
+        link, u = self.link, self.update if self.update and not self.update["why"] else None
+        if not link or self.build is None or self.updating or self.offering is link:
             return
-        ok, m = await self.fileop("update", VERSION, "", d)
-        if not ok and self.link:  # said no, or it failed: don't ask again until the bridge restarts
+        d, v = (u["files"]["ClauDS.cia"], u["version"]) if u else (bundled_app(), VERSION)
+        new = cia_build(d)
+        if new <= self.build or new == self.no_update:
+            return
+        self.offering = link
+        try:
+            good, m = await self.fileop("update", v, "This also updates ClauDS on your computer." if u else "", d)
+        finally:
+            self.offering = None
+        if not good and self.link is link:  # said no, or it failed: don't ask again until the bridge restarts
             self.no_update = new
-        log("console update to %s: %s" % (VERSION, m.decode("utf-8", "replace")))
+        elif good and self.link is link:
+            self.build = new  # it's about to restart, so don't offer the same one again
+        log("console update to %s: %s" % (v, m.decode("utf-8", "replace")))
+        if good and u:
+            await self.install_update()
+
+    async def check_updates(self, ask=True):
+        """Looks at GitHub once. Tells the terminal and the console about a version they haven't heard of."""
+        run = asyncio.get_running_loop().run_in_executor
+        v, assets = await run(None, latest_release)
+        if version_of(v) > version_of(VERSION):
+            if not self.update or self.update["version"] != v:
+                files = unpack_update(v, await run(None, release_file, assets, "ClauDS-bridge.zip"))
+                why = (await run(None, plan_update, v))[1]
+                self.update = {"version": v, "files": files, "why": why}
+                if why:
+                    log("ClauDS %s is available, but it can't install itself here: %s.\nUpdate this folder yourself, then restart the bridge. Or sort that out and type u." % (v, why))
+                elif ask:
+                    log("ClauDS %s is available. You have %s.\nUpdate now? Type y and press Enter here%s." % (v, VERSION, ", or allow it on your console" if self.build is not None and self.link else ""))
+        elif v == VERSION and not self.checked_app:  # a fresh download from GitHub doesn't include the console app
+            mine, a = bundled_app(), assets.get("ClauDS.cia") or {}
+            if a.get("digest") != "sha256:" + hashlib.sha256(mine).hexdigest() and os.access(HERE, os.W_OK):
+                d = await run(None, release_file, assets, "ClauDS.cia")
+                if cia_build(d) > cia_build(mine):
+                    put_file("ClauDS.cia", d)
+            self.checked_app = True
+
+    async def watch_updates(self):
+        failed = False
+        await asyncio.sleep(5)
+        while True:
+            self.cfg.load()
+            if self.cfg.d["updates"] and not self.updating:
+                try:
+                    await self.check_updates()
+                    failed = False
+                except Exception as e:
+                    if not failed:  # once is enough when the internet is down
+                        log("couldn't check for updates:", e)
+                    failed = True
+            asyncio.create_task(self.offer_update())
+            await asyncio.sleep(UPDATE_EVERY)
+
+    async def ask_updates(self):
+        """Someone typed u."""
+        if self.updating:
+            return
+        self.update = None  # look again, in case what was in the way is gone
+        try:
+            await self.check_updates(ask=False)
+        except Exception as e:
+            return log("couldn't check for updates:", e)
+        if not self.update:
+            log("you have the latest version, " + VERSION)
+        elif not self.update["why"]:
+            await self.install_update()
+
+    async def install_update(self):
+        if self.updating or not self.update:
+            return
+        self.updating, u = True, self.update
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, apply_update, u["version"], u["files"])
+        except Exception as e:
+            self.updating = False
+            return log("the update didn't install: %s" % e)
+        busy = lambda: any(c.running or c.asks for c in self.chats.values())
+        log("updated to %s. Restarting%s" % (u["version"], " when Claude has finished what it's doing" if busy() else ""))
+        await asyncio.sleep(1)
+        while busy():
+            await asyncio.sleep(1)
+        await self.restart()
+
+    async def restart(self):
+        """Becomes the new version, in the same window."""
+        await asyncio.gather(*(self.kill(c) for c in self.chats.values()), return_exceptions=True)
+        if self.link:
+            self.link.w.close()
+        cmd = [sys.executable, os.path.join(HERE, "clauds_bridge.py")] + [a for a in sys.argv[1:] if a != "--pair"]
+        sys.stdout.flush()
+        if os.name == "nt":  # exec there would let go of the window
+            for s in self.servers:
+                s.close()
+            os._exit(subprocess.call(cmd))
+        os.execv(cmd[0], cmd)
 
     async def mcp_client(self, r, w):
         try:
@@ -1478,12 +1692,15 @@ class Bridge:
     async def run(self):
         s = await asyncio.start_server(self.client, "0.0.0.0", self.cfg.d["port"], limit=1 << 20)
         m = await asyncio.start_server(self.mcp_client, "127.0.0.1", 0, limit=16 << 20)
-        self.mcp_port = m.sockets[0].getsockname()[1]
+        self.mcp_port, self.servers = m.sockets[0].getsockname()[1], (s, m)
+        if self.cfg.d["desktop"] and os.path.exists(os.path.join(HOME, "connector.py")):
+            shutil.copyfile(os.path.abspath(__file__), os.path.join(HOME, "connector.py"))  # so it's never older than the bridge
         asyncio.create_task(self.tts_worker())
         asyncio.create_task(self.beacon())
         asyncio.create_task(self.sync.follow())
         asyncio.create_task(self.watch_exports())
         asyncio.create_task(self.watch_arrivals())
+        asyncio.create_task(self.watch_updates())
         loop = asyncio.get_running_loop()
         if sys.stdin and not sys.stdin.closed:
             def reader():
@@ -1982,6 +2199,10 @@ def main():
         return print("This computer's other Claude Code projects and sessions are now %s on the console." % ("shown" if a[1] == "on" else "hidden"))
     if a[0] == "import" and len(a) == 2:
         return print("Imported %d chats and %d projects into the Home tab. Restart the bridge if it's running." % import_export(a[1]))
+    if a[0] == "updates" and a[1:] in (["on"], ["off"]):
+        with cfg.change() as d:
+            d["updates"] = a[1] == "on"
+        return print("The bridge %s GitHub for new versions." % ("checks" if a[1] == "on" else "no longer checks"))
     if a[0] == "desktop" and a[1:] in (["on"], ["off"]):
         connect_desktop(a[1] == "on")
         with cfg.change() as d:

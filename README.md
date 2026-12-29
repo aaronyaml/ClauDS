@@ -42,7 +42,12 @@ Get `ClauDS.cia` from the [latest release](https://github.com/aaronyaml/ClauDS/r
 
 No working camera? Put both on the same Wi-Fi and choose **Compare a code**: check that both show the same six digits and say yes on each. To pair another console later, type `p` in the bridge window.
 
-**Updates:** update this folder on your computer and restart the bridge. If its `bridge/ClauDS.cia` is newer than the app on your console, the console offers to install it over Wi-Fi. (HOME Menu version only, from 0.1.8.)
+**Updates:** while it runs, the bridge checks this repository's releases every 10 minutes. When there's a new version, it asks in its window and on your console:
+
+- **Update on the console:** the app installs over Wi-Fi, then the bridge updates and restarts itself.
+- **Type `y` in the bridge window:** the bridge updates and restarts, then your console offers its own update.
+
+It waits for Claude to finish before it restarts. Type `u` to check right away. In a git clone it only moves forward to the release, and leaves the folder alone if you have changes or commits of your own. The previous bridge files are kept in `~/.clauds/previous-bridge` (not for git clones). To stop checking, run `python3 bridge/clauds_bridge.py updates off`. The console part needs the HOME Menu version, 0.1.8 or later.
 
 **Code projects and sessions:** the first time it starts, the bridge asks whether to show everything you've used Claude Code for on this computer. If you'd rather pick, say no and share folders one at a time with `python3 bridge/clauds_bridge.py add ~/code/my-project`.
 
@@ -56,7 +61,7 @@ The Mac script asks these for you. Elsewhere, run `python3 bridge/clauds_bridge.
 
 Away from home, or with your computer off? See [docs/ANYWHERE.md](docs/ANYWHERE.md).
 
-To update, install the new `ClauDS.cia` over the old one, get the new repository files and restart the bridge. Your pairing is kept.
+To update by hand (needed once from 0.1.9 or older), install the new `ClauDS.cia` over the old one, get the new repository files and restart the bridge. Your pairing is kept.
 
 ## Controls
 
@@ -81,7 +86,7 @@ Commands and file reads are summed up in one line, like "Read a file, ran 5 comm
 - The pairing QR code works once and expires after three minutes. Anyone who scans it before you do gets in, so don't show it on a stream. The six-digit method uses X25519. Each console has its own key, and you can revoke it.
 - Everything on the link is encrypted and authenticated. Details are in [docs/PROTOCOL.md](docs/PROTOCOL.md). It hasn't had an independent audit.
 - New sessions always start in **Ask first**. There is no "skip all permissions" mode. Rules already in your Claude Code settings still apply, so anything you've pre-approved there won't ask.
-- The console can update ClauDS over the link, after you allow it there. It refuses to install anything that isn't ClauDS.
+- Updates come from this repository's GitHub releases over HTTPS, are checked against GitHub's checksum, and install only after you agree. They aren't signed separately, so they're as trustworthy as this repository. The console refuses to install anything that isn't ClauDS. Checking sends GitHub nothing about you beyond what any download does, such as your IP address.
 - SD card changes are confirmed by the console itself, in every mode. Writes are limited to `/3ds`, `/Themes` and `/Splashes`, and replaced or deleted files are kept in `/3ds/ClauDS/backup`. Firmware, Luma and boot files can't be changed. Internal storage can be read, never written: each file read asks first, and the files that identify your console or accounts are off limits. Listing folders and installed apps doesn't ask.
 - Losing the console or its SD card means losing its key. Run `devices`, then `forget <number>`.
 - Everyone runs their own bridge with their own Claude sign-in. Don't host one for other people.
