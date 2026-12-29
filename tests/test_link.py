@@ -178,6 +178,99 @@ async def net():
 asyncio.run(net())
 
 
+async def keys():
+    """The real app, built for this computer, against a real bridge."""
+    src = [os.path.join(d, f) for d in (S, S + "/quirc") for f in sorted(os.listdir(d)) if f.endswith(".c") and f != "main.c"]
+    subprocess.check_call(["gcc", "-O1", "-std=gnu11", "-w", "-I" + S, *src, os.path.join(R, "host", "plat_host.c"), "-lm", "-o", T + "/app"])
+    with open(T + "/weak.c", "w") as f:
+        f.write('#include "net.h"\n#include "plat.h"\n#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\nint app_dirty;\nuint32_t plat_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }\n'
+                'int plat_random(void *p, size_t n) { for (size_t i = 0; i < n; i++) ((char *)p)[i] = i; return 0; }\nvoid net_on_frame(char t, char *d, size_t n) {}\n'
+                'int main(int c, char **v) { net_pair("127.0.0.1", atoi(v[1])); uint32_t t = plat_ms(); while (net_state != NET_OFF && plat_ms() - t < 3000) net_tick(plat_ms()); puts(net_error); }\n')
+    subprocess.check_call(["gcc", "-std=gnu11", "-w", "-I" + S, T + "/weak.c", S + "/net.c", S + "/crypto.c", "-o", T + "/weak"])
+    first = os.urandom(32)
+    cfg = b.Config()
+    with cfg.change() as d:
+        d["devices"], d["updates"] = [], False
+    cfg.add_device(first, "Test")
+    br, said = b.Bridge(cfg), []
+    version, keep, b.log = b.VERSION, b.log, lambda *a: said.append(" ".join(map(str, a)))
+    srv = await asyncio.start_server(br.client, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    sd = T + "/card/3ds/ClauDS"
+    os.makedirs(sd)
+
+    def write(key):
+        with open(sd + "/config.txt", "w") as f:
+            f.write("key=%s\nhost=127.0.0.1:%d\n" % (key.hex(), port))
+
+    def saved():
+        return dict(x.split("=", 1) for x in open(sd + "/config.txt").read().split())
+
+    async def app(ms=2500, keys=""):
+        p = await asyncio.create_subprocess_exec(T + "/app", stdin=-1, stdout=-3, cwd=T, env={**os.environ, "CLAUDS_SD": T + "/card"})
+        t = asyncio.create_task(p.communicate((keys + "wait %d\nquit\n" % ms).encode()))
+        up = None  # the last connection it made
+        while not t.done():
+            up = br.link or up
+            await asyncio.sleep(.02)
+        await asyncio.sleep(.2)
+        return up
+    dev = lambda: b.Config().d["devices"][0]
+    write(first)
+    up = await app()
+    k1 = saved()["key"]
+    ok(up and k1 != first.hex() and dev()["key"] == k1 and "next" not in dev() and up.key.hex() == k1, "after pairing, both sides move to the same new key")
+    ok(saved()["v2"] == "1" and not os.path.exists(sd + "/config.new") and list(b.Config().keys().values()) == [bytes.fromhex(k1)], "the old key is gone from both sides")
+    ok(await app() and saved()["key"] == k1, "nothing changes without an update")
+    b.VERSION += "-new"
+    ok(await app() and saved()["key"] != k1 and dev()["key"] == saved()["key"], "an update changes the key")
+    now = bytes.fromhex(saved()["key"])
+    write(first)
+    ok(not await app(1500) and saved()["key"] == first.hex(), "an old key is refused")
+
+    write(now)
+    b.VERSION += "-again"
+    os.chmod(sd, 0o500)
+    if not os.access(sd, os.W_OK):  # not when run as root
+        up = await app()
+        ok(up and saved()["key"] == now.hex() and up.key == now and now in b.Config().keys().values(), "a console that can't save keeps working with its key")
+    os.chmod(sd, 0o700)
+    os.rename(sd + "/config.txt", sd + "/config.new")
+    ok(await app() and saved()["key"] == dev()["key"] != now.hex(), "power lost while saving doesn't lose the pairing")
+
+    r, w = await asyncio.open_connection("127.0.0.1", port)  # a one-time key chosen to make the shared secret zero
+    k = bytes.fromhex(dev()["key"])
+    w.write(b"CDS2" + os.urandom(16) + bytes(32) + hashlib.sha256(b"id" + k).digest()[:8])
+    ok(await asyncio.wait_for(r.read(100), 3) == b"", "a zero one-time key is refused")
+
+    async def old_bridge(self, keys):
+        raise ValueError("not a ClauDS console")
+    real, b.Link.handshake2 = b.Link.handshake2, old_bridge
+    ok(not await app(3000), "a console never goes back to the older exchange with a bridge that had the new one")
+    write(k)
+    with open(sd + "/config.txt", "a") as f:
+        f.write("host=127.0.0.1:1\n")  # a second address, where nothing answers
+    up = await app(3000)
+    ok(up and up.next is None and saved()["key"] == k.hex(), "a new app still reaches an older bridge")
+    b.Link.handshake2, b.log, b.VERSION = real, keep, version
+    write(k)
+    await app()
+    k = saved()["key"]
+    up = await app(2500, "wait 1500\npress SELECT\nwait 200\npress A\n")
+    ok(up and saved()["key"] == dev()["key"] != k and up.key.hex() == dev()["key"], "the key can be changed on the console")
+    k = saved()["key"]
+    await app(1500, "wait 1500\npress SELECT\nwait 200\npress Y\nwait 200\npress A\n")
+    ok(not b.Config().keys() and k not in open(sd + "/config.txt").read(), "unpairing removes the key from both sides")
+    cfg.add_device(bytes.fromhex(k), "Test")
+    p = await asyncio.create_subprocess_exec(T + "/weak", str(port), stdout=-1)
+    ok(b"safe key" in (await asyncio.wait_for(p.communicate(), 10))[0], "no key is made from guessable numbers")
+    srv.close()
+    with cfg.change() as d:
+        d["devices"] = []
+
+asyncio.run(keys())
+
+
 async def deleting():
     b_home, sid = os.environ["CLAUDS_HOME"], "11111111-2222-3333-4444-555555555555"
     os.environ["CLAUDE_CONFIG_DIR"] = T + "/cc"

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- Every connection now uses fresh one-time keys, so recorded traffic stays unreadable even if a console's key is stolen later.
+- The pairing key is replaced after pairing and after every update. Both sides work out the new one, so it's never sent, and the old one stops working.
+- Fixed: if the console's secure random generator wasn't available, pairing by six-digit code could have used guessable numbers. It's now refused.
+- Press SELECT in the main list to change the key or unpair.
+- New licence: free for everyone, never to be sold. Versions up to 0.4.0 stay under MIT.
+- Camera noise and button timing are mixed into the console's random numbers.
+
 ## 0.4.0
 
 - Start a new project from the console: pick **New session**, then **New project**, and type a name.

@@ -6,7 +6,7 @@
 enum { K_A = 1, K_B = 2, K_X = 4, K_Y = 8, K_UP = 16, K_DOWN = 32, K_LEFT = 64, K_RIGHT = 128, K_L = 256, K_R = 512, K_START = 1024, K_SELECT = 2048, K_TOUCH = 4096 };
 typedef struct { uint32_t down, held, up; int tx, ty; int stick_y; } Input;
 uint32_t plat_ms(void);
-void plat_random(void *p, size_t n);
+int  plat_random(void *p, size_t n); /* returns 0 if the system's secure generator wasn't available */
 int  plat_wifi(void);
 int  plat_battery(int *charging); /* percent, or -1 if the console won't say */
 /* Opens the system keyboard. Returns 1 if the user confirmed. */

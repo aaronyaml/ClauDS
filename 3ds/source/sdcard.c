@@ -38,7 +38,7 @@ static int secret(const char *p) {
 }
 int sd_can_read(const char *p) {
     int twl; const char *in = inner(p, &twl); if (in) return clean(in) && !secret(in);
-    return clean(p) && strcasecmp(p, "/3ds/ClauDS/config.txt"); /* that file holds the key */
+    return clean(p) && strcasecmp(p, "/3ds/ClauDS/config.txt") && strcasecmp(p, "/3ds/ClauDS/config.new"); /* those hold the key */
 }
 int sd_can_write(const char *p) {
     if (!clean(p) || own(p) || p[strlen(p) - 1] == '/') return 0;

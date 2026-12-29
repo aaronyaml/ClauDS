@@ -21,15 +21,41 @@ The commitment is what makes six digits enough: someone in the middle has to cho
 
 ## Session
 
-1. Console → bridge: `"CDS1" || Nc || H("id" || K)[0:8]`
-2. Bridge → console: `Nb || M(K, "srv" || Nc || Nb)`
-3. Console → bridge: `M(K, "cli" || Nc || Nb)`
+`K` is the pairing key. `Ec` and `Eb` are X25519 public keys made for this connection and thrown away after it. Nonces are 16 bytes.
 
-Keys are `M(K, "c2s" || Nc || Nb)` and `M(K, "s2c" || Nc || Nb)`. Each splits into an encryption key `M(k, "enc")` and a tag key `M(k, "mac")`.
+1. Console → bridge: `"CDS2" || Nc || Ec || H("id" || K)[0:8]`
+2. Bridge → console: `Nb || Eb || M(S, "srv" || Nc || Nb)`
+3. Console → bridge: `M(S, "cli" || Nc || Nb)`
+
+`S = M(K, "v2" || X25519 shared secret || Nc || Ec || H("id" || K)[0:8] || Nb || Eb)`. An all-zero shared secret is refused.
+
+Keys are `M(S, "c2s" || Nc || Nb)` and `M(S, "s2c" || Nc || Nb)`. Each splits into an encryption key `M(k, "enc")` and a tag key `M(k, "mac")`.
 
 A frame is `length(4) || ciphertext || tag(16)`. The keystream is `M(enc, seq(8) || block(4))` for each 32-byte block, and the tag is the first 16 bytes of `M(mac, seq(8) || length(4) || ciphertext)`. `seq` counts frames from 0 in each direction, so a frame that is replayed, dropped or changed ends the connection. The plaintext is one type byte and then NUL-separated UTF-8 fields.
 
-**Not provided:** forward secrecy. Someone who records traffic and later steals a console's key could read the recording.
+This gives forward secrecy: someone who records traffic and later steals `K` still can't read the recording.
+
+**Before 0.5.0** the exchange was `"CDS1"`, without `Ec` and `Eb` and with `K` in place of `S`. The bridge still accepts it, so older apps can connect and update. A console tries it only if the bridge doesn't answer the new one, and never again once the new one has worked with that bridge.
+
+## Changing the pairing key
+
+`K` is replaced after pairing, and whenever the bridge or the app has been updated. The next key is `M(S, "next key")`. Both sides already have it, so it's never sent.
+
+1. The bridge saves the next key beside the current one, accepts either, and sends an empty `R` frame.
+2. The console writes the next key to its SD card, reads it back, and hangs up.
+3. The console connects with the next key. Only then does the bridge delete the old one.
+
+If anything stops partway, the key the console still has keeps working and the change is tried again at the next connection. A console that can't save answers `R` with `0` and carries on. A key set with `CLAUDS_KEY` is fixed and isn't changed.
+
+The person can also ask for a change: the console sends `R` with `1`, and the steps above follow. To unpair, it sends `Z`. The bridge deletes the key, answers `Z` and hangs up, and the console deletes its copy.
+
+This ends the use of an old key that leaked. It can't help if someone is using a stolen current key at the time: forget the console and pair it again.
+
+## Random numbers
+
+The bridge uses the operating system's secure generator. The console uses its own (`PS_GenerateRandomBytes`), XORed with a hash of camera noise from scanning and of button presses and their timing. That can only add to it. If the console's generator isn't available, pairing by comparing a code is refused, because that key would be guessable. None of this depends on the method being secret.
+
+**Not provided:** protection from someone who controls your computer or has your SD card. The connection is protected between the console and your computer. From there, Claude Code talks to Anthropic over its own encrypted connection.
 
 ## Discovery
 

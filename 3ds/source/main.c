@@ -10,11 +10,12 @@ const char *plat_sd = "sdmc:";
 u32 __stacksize__ = 256 * 1024; /* reading QR codes needs more than the default 32 KB */
 static int have_ps, have_ac, have_snd, have_cam;
 uint32_t plat_ms(void) { return (uint32_t)osGetTime(); }
-void plat_random(void *p, size_t n) {
-    if (have_ps && R_SUCCEEDED(PS_GenerateRandomBytes(p, n))) return;
-    /* The bridge adds its own random half to every session, so this only has to be different each time. */
+int plat_random(void *p, size_t n) {
+    if (have_ps && R_SUCCEEDED(PS_GenerateRandomBytes(p, n))) return 1;
+    /* Guessable, so it's never enough to make a key from. Sessions still work, as the pairing key and the bridge's random half protect them. */
     static uint32_t count; uint8_t h[32]; uint64_t t[4] = {svcGetSystemTick(), osGetTime(), ++count, (uintptr_t)&t};
     for (size_t i = 0; i < n; i += 32) { t[2] += i; t[0] ^= svcGetSystemTick() << 17; Sha256 s; sha256_init(&s); sha256_update(&s, t, sizeof t); sha256_final(&s, h); memcpy((uint8_t *)p + i, h, n - i < 32 ? n - i : 32); }
+    return 0;
 }
 int plat_wifi(void) { u32 s = 0; return !have_ac || (R_SUCCEEDED(ACU_GetWifiStatus(&s)) && s != 0); }
 

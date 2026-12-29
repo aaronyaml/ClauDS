@@ -24,4 +24,4 @@ Making a release (running bridges offer it to people within a few minutes):
 3. Pack the bridge: `cd bridge && zip ../build/ClauDS-bridge.zip clauds_bridge.py qrcodegen.py start-mac.command ClauDS.cia`
 4. Push, then make a **draft** release tagged `v` plus the version, with those three files. Publish it once all of them are uploaded. Bridges hold it back until the `app` and `tests` jobs have passed for that commit, and never offer it if they fail. If you rename those jobs, bridges already out there stop updating.
 
-By contributing, you agree that your work is released under the [MIT licence](LICENSE).
+By contributing, you agree that your work is released under the [PolyForm Noncommercial License](LICENSE), like the rest of ClauDS, and can't be sold by anyone.

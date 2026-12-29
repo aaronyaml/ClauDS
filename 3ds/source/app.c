@@ -16,13 +16,13 @@ Canvas app_top = {400, 240, top_px, 0, 0, 400, 240}, app_bot = {320, 240, bot_px
 int app_dirty = 1;
 #define T (&app_top)
 #define B (&app_bot)
-#define VERSION "0.4.0"
-#define BUILD "12" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
+#define VERSION "0.5.0"
+#define BUILD "13" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
 #define OWN_TITLE 0x000400000FC1D500ull
 #define ELL "\xe2\x80\xa6"
 
 /* ---- state ---- */
-enum { S_CONNECT, S_LIST, S_PROJECTS, S_CHAT, S_TALK, S_SETTINGS, S_CAMERA, S_SCAN };
+enum { S_CONNECT, S_LIST, S_PROJECTS, S_CHAT, S_TALK, S_SETTINGS, S_CAMERA, S_SCAN, S_PAIR };
 static int screen = S_CONNECT;
 static uint32_t now_ms;
 typedef struct { char role; char *text; size_t n, cap; Doc doc; int kind; char id[24]; int iw, ih; uint16_t *px; int asked, stale; } Msg;
@@ -309,13 +309,17 @@ static void file_request(char *d, size_t n) { /* id, op, path, reason, data... *
 
 /* ---- network ---- */
 static char *split(char **p, char *end) { char *s = *p; if (s > end) return ""; *p = s + strlen(s) + 1; return s; }
+static int del_chat; static char del_id[40], del_title[80]; /* the chat you're being asked about deleting */
+static int save_config(void); static void change_key(void); static void forget_pairing(const char *said); static int key_asked, unpair_ask; static uint32_t unpair_t;
 static void ask_list(void) { net_sendf('L', 2, "code", "all"); /* sessions, and any chats kept from before or sent from claude.ai */ }
 static void go(int s) { screen = s; app_dirty = 1; }
 static void open_chat(const char *id) { char b[40]; snprintf(b, sizeof b, "%s", id); net_sendf('O', 1, b); }
 void net_on_frame(char type, char *d, size_t n) {
     char *p = d, *end = d + n; app_dirty = 1;
     switch (type) {
-    case 1: net_sendf('H', 3, "1", BUILD, plat_can_update() ? "cia" : "3dsx"); if (chat_id[0]) open_chat(chat_id); ask_list(); if (screen == S_CONNECT) go(chat_id[0] ? S_CHAT : S_LIST); break;
+    case 1: if (key_asked == 2) toast("This console has a new key"); key_asked = 0;
+        if (net_v2 && !net_pinned) { net_pinned = 1; save_config(); }
+        net_sendf('H', 3, "1", BUILD, plat_can_update() ? "cia" : "3dsx"); if (chat_id[0]) open_chat(chat_id); ask_list(); if (screen == S_CONNECT) go(chat_id[0] ? S_CHAT : S_LIST); break;
     case 'I': snprintf(bridge_name, sizeof bridge_name, "%s", split(&p, end)); has_stt = *split(&p, end) == '1'; has_tts = *split(&p, end) == '1'; break;
     case 'l': {
         char *q = malloc(n + 1); if (!q) break;
@@ -358,6 +362,8 @@ void net_on_frame(char type, char *d, size_t n) {
     case 'W': tk_done = 1; break;
     case 'f': file_request(d, n); break;
     case 'E': toast(d); break;
+    case 'R': change_key(); break;
+    case 'Z': forget_pairing("Unpaired"); break;
     case 'D': displaced = 1; net_close(); snprintf(net_error, sizeof net_error, "Another console is using the bridge"); go(S_CONNECT); break;
     }
 }
@@ -366,16 +372,40 @@ void net_on_frame(char type, char *d, size_t n) {
 static char hosts[4][80]; static int nhost, host_i, tried, have_key; static uint32_t retry_at; static int fails;
 static void load_config(void) {
     char p[160]; snprintf(p, sizeof p, "%s/3ds/ClauDS/config.txt", plat_sd); FILE *f = fopen(p, "r"); char l[200]; nhost = 0;
+    if (!f) { snprintf(p, sizeof p, "%s/3ds/ClauDS/config.new", plat_sd); f = fopen(p, "r"); } /* power was lost between the two steps of saving */
     if (!f) return;
-    while (fgets(l, sizeof l, f)) { l[strcspn(l, "\r\n")] = 0; if (!strncmp(l, "key=", 4)) { have_key = net_set_key(l + 4); if (have_key) snprintf(net_pair_key, sizeof net_pair_key, "%s", l + 4); } else if (!strncmp(l, "host=", 5) && nhost < 4) snprintf(hosts[nhost++], 80, "%s", l + 5); }
+    while (fgets(l, sizeof l, f)) { l[strcspn(l, "\r\n")] = 0; if (!strncmp(l, "key=", 4)) { have_key = net_set_key(l + 4); if (have_key) snprintf(net_pair_key, sizeof net_pair_key, "%s", l + 4); } else if (!strcmp(l, "v2=1")) net_pinned = 1; else if (!strncmp(l, "host=", 5) && nhost < 4) snprintf(hosts[nhost++], 80, "%s", l + 5); }
     fclose(f);
 }
 static char found_host[40], found_name[48]; static int found_port, found_pair, pair_port; static uint32_t found_at; static char pair_host[80];
-static void save_config(void) {
-    char p[160]; snprintf(p, sizeof p, "%s/3ds/ClauDS/config.txt", plat_sd); sd_mkdirs("/3ds/ClauDS/x"); FILE *f = fopen(p, "w"); if (!f) { toast("Couldn't save to the SD card"); return; }
-    if (net_pair_key[0]) fprintf(f, "key=%s\n", net_pair_key);
-    for (int i = 0; i < nhost; i++) fprintf(f, "host=%s\n", hosts[i]);
-    fclose(f);
+/* The new file is written and read back before the old one goes, so a key can't be lost halfway. */
+static int save_config(void) {
+    char p[160], q[160], l[200]; snprintf(p, sizeof p, "%s/3ds/ClauDS/config.txt", plat_sd); snprintf(q, sizeof q, "%s/3ds/ClauDS/config.new", plat_sd); sd_mkdirs("/3ds/ClauDS/x");
+    FILE *f = fopen(q, "w"); int ok = f != NULL;
+    if (f) {
+        if (net_pair_key[0]) fprintf(f, "key=%s\n", net_pair_key);
+        if (net_pinned) fprintf(f, "v2=1\n");
+        for (int i = 0; i < nhost; i++) fprintf(f, "host=%s\n", hosts[i]);
+        ok = !ferror(f); if (fclose(f)) ok = 0;
+    }
+    if (ok && net_pair_key[0]) { f = fopen(q, "r"); ok = f && fgets(l, sizeof l, f) && !strncmp(l, "key=", 4) && !strncmp(l + 4, net_pair_key, 64); if (f) fclose(f); }
+    if (ok) { remove(p); ok = !rename(q, p); }
+    if (!ok) toast("Couldn't save to the SD card");
+    return ok;
+}
+/* The bridge has the next key ready. Both sides worked it out from this connection's one-time keys, so there's nothing to send. */
+static void change_key(void) {
+    char old[65]; memcpy(old, net_pair_key, 65); if (!net_v2 || !net_next_key[0]) return;
+    memcpy(net_pair_key, net_next_key, 65);
+    if (save_config()) { net_set_key(net_pair_key); net_close(); if (key_asked) key_asked = 2; } /* coming back with the new key is what tells the bridge to drop the old one */
+    else { memcpy(net_pair_key, old, 65); key_asked = 0; net_sendf('R', 1, "0"); }
+    memset(old, 0, sizeof old); memset(net_next_key, 0, sizeof net_next_key);
+}
+/* Forgets the computer on this side: the key, its addresses and what was on screen. */
+static void forget_pairing(const char *said) {
+    net_close(); cards_drop(1); apps_end(); msgs_clear(); char none[65]; memset(none, '0', 64); none[64] = 0; net_set_key(none);
+    memset(net_pair_key, 0, sizeof net_pair_key); memset(net_next_key, 0, sizeof net_next_key); have_key = net_pinned = nhost = host_i = 0; unpair_ask = 0; unpair_t = 0; key_asked = 0;
+    chat_id[0] = del_id[0] = draft[0] = 0; nitem = sel = list_scroll = list_loaded = nproj = 0; net_error[0] = 0; if (save_config()) toast(said); go(S_CONNECT);
 }
 static void start_pair(const char *h, int port) { snprintf(pair_host, sizeof pair_host, "%s", h); pair_port = port; net_pair(h, port); app_dirty = 1; }
 static void discover(void) {
@@ -471,11 +501,34 @@ static void draw_connect(void) {
     gfx_text_center(B, &font_ui, 0, 220, 320, DIM, "START to quit");
 }
 #define ROW 40
-static int del_chat; static char del_id[40], del_title[80]; /* the chat you're being asked about deleting */
 static void draw_delete(void) {
     top_bar(del_chat ? "Delete this chat?" : "Delete this session?", net_state == NET_READY ? "" : "Reconnecting" ELL); gfx_text_fit(T, &font_title, 12, 52, 376, INK, del_title);
     static Doc d; const char *t = del_chat ? "It goes for good, with its pictures, from this console and your computer. Nothing changes on claude.ai." : "The conversation goes from this console and from Claude Code on your computer. Your project's files stay as they are.\n\nYour computer keeps a copy in ~/.clauds/deleted."; doc_layout(&d, t, DOC_UI, 370); doc_draw(T, &d, t, 12, 94, 370);
     button(20, 62, 280, 56, "Delete", "A", 1); button(20, 128, 280, 56, "Keep it", "B", 0);
+}
+static void draw_pair(void) {
+    static Doc d; int on = net_state == NET_READY; const char *t;
+    top_bar(unpair_ask ? "Unpair this console?" : "Pairing", on ? "Connected" : "Not connected");
+    if (unpair_t) { gfx_text_center(T, &font_title, 0, 96, 400, INK, "Unpairing" ELL); return; }
+    if (unpair_ask) t = on ? "This console and your computer both forget the key, and it stops working.\n\nTo use them again, or to pair with another computer, scan a new code. Your sessions stay on your computer."
+        : "This console forgets the key, but your computer can't be reached, so **it still accepts it**.\n\nIf the key may have leaked, run this on your computer too, with the number it lists:\n\n`clauds_bridge.py devices`\n\n`clauds_bridge.py forget 1`";
+    else t = "**Change the key** if someone may have seen it, for example on your SD card. It takes a second, and the old key stops working.\n\n**Unpair** to move to another computer, or if someone may already be using your key.\n\nThe key also changes by itself after every update.";
+    gfx_text_fit(T, &font_title, 12, 32, 376, INK, unpair_ask ? "Forget this computer" : bridge_name[0] ? bridge_name : "Your computer"); doc_layout(&d, t, DOC_MARKDOWN, 376); doc_draw(T, &d, t, 12, 70, 376);
+    if (unpair_ask) { button(20, 62, 280, 56, "Unpair", "A", 1); button(20, 128, 280, 56, "Keep it", "B", 0); return; }
+    button(20, 30, 280, 56, key_asked ? "Changing the key" ELL : "Change the key", "A", 1); button(20, 96, 280, 56, "Unpair", "Y", 0); button(20, 162, 280, 40, "Back", "B", 0);
+}
+static void input_pair(const Input *in) {
+    if (unpair_t) return;
+    if (unpair_ask) {
+        if ((in->down & K_B) || pressed_y(in, 20, 128, 280, 56)) { unpair_ask = 0; app_dirty = 1; }
+        else if ((in->down & K_A) || pressed_y(in, 20, 62, 280, 56)) { if (net_state == NET_READY) { net_sendf('Z', 1, "1"); unpair_t = now_ms ? now_ms : 1; app_dirty = 1; } else forget_pairing("Unpaired on this console"); }
+        return;
+    }
+    if ((in->down & K_B) || pressed_y(in, 20, 162, 280, 40)) go(S_LIST);
+    else if ((in->down & K_Y) || pressed_y(in, 20, 96, 280, 56)) { unpair_ask = 1; app_dirty = 1; }
+    else if ((in->down & K_A) || pressed_y(in, 20, 30, 280, 56)) {
+        if (net_state != NET_READY) toast("Not connected yet"); else if (!net_v2) toast("Update the bridge first"); else if (!key_asked) { key_asked = 1; net_sendf('R', 1, "1"); app_dirty = 1; }
+    }
 }
 static void draw_list(void) {
     if (del_id[0]) { draw_delete(); return; }
@@ -496,7 +549,7 @@ static void draw_list(void) {
         Item *i = items + k - 1; gfx_text_fit(B, &font_ui_b, 20, y + 3, i->running ? 200 : 276, INK, i->title); gfx_text_fit(B, &font_ui, 20, y + 20, 276, DIM, i->sub);
         if (i->running) gfx_text(B, &font_ui, 250, y + 4, BLUE, "Working", -1);
     }
-    gfx_noclip(B); gfx_text_center(B, &font_ui, 0, 219, 320, DIM, !list_loaded ? "Loading" ELL : sel > 0 && sel <= nitem ? "A open    Y delete    START quit" : "A open    START quit");
+    gfx_noclip(B); gfx_text_center(B, &font_ui, 0, 219, 320, DIM, !list_loaded ? "Loading" ELL : sel > 0 && sel <= nitem ? "A open   Y delete   SELECT pairing   START quit" : "A open    SELECT pairing    START quit");
 }
 static void draw_projects(void) {
     int n = nproj + 1; top_bar("New session", bridge_name); gfx_text(T, &font_title, 12, 60, INK, "Which project?", -1);
@@ -666,7 +719,7 @@ static int scan_use(const char *t) {
 }
 static void input_scan(const Input *in) {
     if ((in->down & K_B) || pressed_y(in, 20, 160, 136, 50)) { scan_close(); go(S_CONNECT); return; }
-    int fresh = plat_cam_frame(cam_view), fr, rs; if (fresh) app_dirty = 1;
+    int fresh = plat_cam_frame(cam_view), fr, rs; if (fresh) { static int part; app_dirty = 1; net_stir(cam_view + 400 * 20 * (part++ % 12), 400 * 20 * 2); } /* sensor noise, a strip at a time */
     plat_cam_stats(&fr, &rs); int dead = !fr && now_ms - scan_t > 2500; /* no picture at all: the other mode may work */
     if ((in->down & K_X) || pressed_y(in, 164, 160, 136, 50) || (dead && scan_zoom)) {
         plat_job_wait(); qr_wait = 0; plat_cam_stop(); scan_zoom = !scan_zoom; scan_t = now_ms;
@@ -707,6 +760,7 @@ static void input(const Input *in) {
             else if ((in->down & K_A) || pressed_y(in, 20, 62, 280, 56)) { if (net_state != NET_READY) toast("Not connected yet"); else { net_sendf('D', 1, del_id); del_id[0] = 0; } app_dirty = 1; }
             break;
         }
+        if (in->down & K_SELECT) { unpair_ask = 0; go(S_PAIR); break; }
         if ((in->down & K_Y) && sel > 0 && sel <= nitem) { del_chat = items[sel-1].chat; snprintf(del_id, sizeof del_id, "%s", items[sel-1].id); snprintf(del_title, sizeof del_title, "%s", items[sel-1].title); app_dirty = 1; break; }
         list_nav(in, nitem + 1); int k = touch_row(in, 8, nitem + 1); if (k >= 0) sel = k; if (in->down & K_A) k = sel; if (k < 0) break;
         app_dirty = 1; if (net_state != NET_READY) { toast("Reconnecting" ELL); break; }
@@ -735,6 +789,7 @@ static void input(const Input *in) {
     case S_SETTINGS: input_settings(in); break;
     case S_CAMERA: input_camera(in); break;
     case S_SCAN: input_scan(in); break;
+    case S_PAIR: input_pair(in); break;
     case S_TALK:
         chat_scroll(in);
         if (in->down & K_B) { if (tk == TK_THINK || tk == TK_SPEAK) net_sendf('X', 1, "voice"); talk_stop(); go(S_CHAT); break; }
@@ -750,14 +805,16 @@ static void input(const Input *in) {
 void app_init(void) { load_config(); if (!have_key) app_dirty = 1; }
 int app_frame(const Input *in, uint32_t now) {
     now_ms = now; if (quit_at && now >= quit_at && !ncard) return 0; /* after an update */
+    if (in->down) net_stir(in, sizeof *in);
     int was = net_state; net_tick(now);
     if (was == NET_READY && net_state == NET_OFF) { cards_drop(1); apps_end(); sending = 0; if (dictating) { plat_mic_stop(); dictating = 0; } if (screen == S_TALK) talk_stop(); app_dirty = 1; fails = 0; retry_at = now + 500; }
-    if (net_state == NET_OFF && was != NET_OFF && was != NET_READY && have_key) { fails++; host_i = nhost ? (host_i + 1) % nhost : 0; retry_at = now + (fails < nhost ? 100 : 4000); app_dirty = 1; }
+    if (net_state == NET_OFF && was != NET_OFF && was != NET_READY && have_key) { if (net_again) retry_at = now + 100; else { fails++; host_i = nhost ? (host_i + 1) % nhost : 0; retry_at = now + (fails < nhost ? 100 : 4000); } app_dirty = 1; }
     if (net_state == NET_PAIRED) { /* keep the key, then connect with it */
         have_key = net_set_key(net_pair_key); char a[80]; snprintf(a, sizeof a, "%.60s:%d", pair_host, pair_port); int k = 0; while (k < nhost && strcmp(hosts[k], a)) k++;
         if (k == nhost) { if (nhost < 4) nhost++; memmove(hosts + 1, hosts, sizeof hosts[0] * (nhost - 1)); snprintf(hosts[0], 80, "%s", a); }
-        host_i = 0; save_config(); try_connect();
+        host_i = 0; net_pinned = 0; save_config(); try_connect();
     }
+    if (unpair_t && (net_state != NET_READY || now - unpair_t > 5000)) forget_pairing("Unpaired here, but your computer didn't confirm");
     if (net_state != NET_READY) discover();
     if (net_state == NET_READY) fails = 0;
     if (net_state == NET_OFF && !displaced && have_key && nhost && now >= retry_at && plat_wifi()) { retry_at = now + 4000; try_connect(); }
@@ -772,7 +829,7 @@ int app_frame(const Input *in, uint32_t now) {
     if (status[0] && now > status_until) { status[0] = 0; app_dirty = 1; }
     if (app_dirty) {
         layout_stale(); gfx_noclip(T); gfx_noclip(B); gfx_rect(T, 0, 0, 400, 240, BG); gfx_rect(B, 0, 0, 320, 240, BG);
-        if (ncard) draw_card(); else if (screen == S_CONNECT) draw_connect(); else if (screen == S_LIST) draw_list(); else if (screen == S_PROJECTS) draw_projects(); else if (screen == S_CHAT) draw_chat(); else if (screen == S_SETTINGS) draw_settings(); else if (screen == S_CAMERA) draw_camera(); else if (screen == S_SCAN) draw_scan(); else draw_talk();
+        if (ncard) draw_card(); else if (screen == S_CONNECT) draw_connect(); else if (screen == S_LIST) draw_list(); else if (screen == S_PROJECTS) draw_projects(); else if (screen == S_CHAT) draw_chat(); else if (screen == S_SETTINGS) draw_settings(); else if (screen == S_CAMERA) draw_camera(); else if (screen == S_SCAN) draw_scan(); else if (screen == S_PAIR) draw_pair(); else draw_talk();
         if (status[0]) { int w = gfx_textw(&font_ui_b, status, -1) + 28; if (w > 384) w = 384; gfx_rrect(T, 200 - w / 2, 204, w, 28, 14, INK); gfx_text_fit(T, &font_ui_b, 214 - w / 2, 209, w - 28, BG, status); /* on the top screen, so it never covers a button */ }
     }
     return 1;

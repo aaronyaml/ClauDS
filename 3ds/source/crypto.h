@@ -15,6 +15,6 @@ typedef struct { HmacKey enc, mac; uint64_t seq; } Channel;
 void channel_init(Channel *c, const uint8_t key[32]);
 void channel_xor(Channel *c, uint8_t *d, size_t n);
 void channel_tag(Channel *c, const uint8_t *d, size_t n, uint8_t tag[16]);
-/* X25519 (RFC 7748). Used only for pairing. */
+/* X25519 (RFC 7748). Used for pairing and for each connection's one-time keys. */
 void x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);
 extern const uint8_t X25519_BASE[32];

@@ -79,18 +79,29 @@ To update by hand (needed once from 0.1.9 or older), install the new `ClauDS.cia
 | **D-pad, Circle Pad** | Scroll | Scroll | Move | Scroll |
 | **D-pad left** | Open or fold tool steps | | | |
 
-The main list has your Claude Code sessions, plus any chats sent from claude.ai. New sessions always run in a project folder. Y deletes the selected one (it asks first), and START quits. Deleting a session also removes it from Claude Code on your computer, but never touches your project's files, and a copy of the conversation is kept in `~/.clauds/deleted`. Move it back to the same folder in `~/.claude/projects` to restore it. Other chats are deleted for good.
+The main list has your Claude Code sessions, plus any chats sent from claude.ai. New sessions always run in a project folder. Y deletes the selected one (it asks first), SELECT opens pairing, and START quits. Deleting a session also removes it from Claude Code on your computer, but never touches your project's files, and a copy of the conversation is kept in `~/.clauds/deleted`. Move it back to the same folder in `~/.claude/projects` to restore it. Other chats are deleted for good.
 
 Commands and file reads are summed up in one line, like "Read a file, ran 5 commands". D-pad left opens them. They start folded each time you open the app. The console's battery is shown at the top right.
 
 ## Security
 
+**How the encryption works**
+
+- **When you pair,** the console and your computer agree on a random 256-bit key. A QR code carries it by light, and a six-digit code lets both work it out without sending it.
+- **For every connection,** both make a new X25519 key pair, mix it with the pairing key, and throw it away afterwards. Someone who records your traffic can't read it later, even if they get the pairing key.
+- **After pairing and every update,** the pairing key is replaced on both sides at once. Both work out the new one from that connection's one-time keys, so it's never sent. The old one is deleted once the console has connected with the new one, so a dropped connection can't lock you out.
+- **The random numbers** come from the secure generators built into your computer and console. The console also mixes in camera noise and the timing of your button presses. Knowing the code doesn't help anyone guess them.
+
+**What else to know**
+
 - The pairing QR code works once and expires after three minutes. Anyone who scans it before you do gets in, so don't show it on a stream. The six-digit method uses X25519. Each console has its own key, and you can revoke it.
-- Everything on the link is encrypted and authenticated. Details are in [docs/PROTOCOL.md](docs/PROTOCOL.md). It hasn't had an independent audit.
+- Everything between the console and your computer is encrypted end to end and authenticated, with fresh random keys for every connection. The pairing key is replaced after pairing and after every update, without ever being sent. Details are in [docs/PROTOCOL.md](docs/PROTOCOL.md). It hasn't had an independent audit.
 - New sessions always start in **Ask first**. There is no "skip all permissions" mode. Rules already in your Claude Code settings still apply, so anything you've pre-approved there won't ask.
 - Updates come from this repository's GitHub releases over HTTPS, are checked against GitHub's checksum, and install only after you agree. They aren't signed separately, so they're as trustworthy as this repository. The console refuses to install anything that isn't ClauDS. Checking sends GitHub nothing about you beyond what any download does, such as your IP address.
 - SD card changes are confirmed by the console itself, in every mode. Writes are limited to `/3ds`, `/Themes` and `/Splashes`, and replaced or deleted files are kept in `/3ds/ClauDS/backup`. Firmware, Luma and boot files can't be changed. Internal storage can be read, never written: each file read asks first, and the files that identify your console or accounts are off limits. Listing folders and installed apps doesn't ask.
-- Losing the console or its SD card means losing its key. Run `devices`, then `forget <number>`.
+- **If your key may have been seen**, press SELECT in the main list and choose **Change the key**. The old one stops working in about a second. If someone may already be using it, or you're moving to another computer, choose **Unpair** and scan a new code.
+- The key is in `/3ds/ClauDS/config.txt` on the SD card and `~/.clauds/config.json` on your computer. Don't share either file.
+- Losing the console or its SD card means losing its key. On your computer, run `devices`, then `forget <number>`.
 - Everyone runs their own bridge with their own Claude sign-in. Don't host one for other people.
 
 Found a security problem? Please follow [SECURITY.md](SECURITY.md) instead of opening an issue.
@@ -127,6 +138,10 @@ Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md). Changes are listed in [CHA
 
 ## Licence
 
-[MIT](LICENSE). Other people's work is credited in [THIRD_PARTY.md](THIRD_PARTY.md).
+**Free for everyone, and never for sale.** You can use ClauDS, read the code, change it and share it, for any noncommercial purpose. Nobody may make money from it, or from anything built on it, and its author won't either.
+
+The terms are the [PolyForm Noncommercial License 1.0.0](LICENSE). If you share ClauDS or something built on it, pass on that licence and its notice. Because commercial use isn't allowed, this isn't "open source" in the strict sense of the term, though all the code is open to read. Versions up to 0.4.0 were released under the MIT licence, and those copies keep it.
+
+Parts made by others keep their own licences, credited in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 Claude is a trademark of Anthropic. Nintendo 3DS and Nintendo 2DS are trademarks of Nintendo. For a terminal-style take on the same idea, see [ds-claude-terminal](https://github.com/logancarrillo/ds-claude-terminal).

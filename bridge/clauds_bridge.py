@@ -20,7 +20,7 @@ Uses whatever login Claude Code already has. Each person should run their own br
 """
 import array, asyncio, calendar, contextlib, base64, hashlib, hmac, io, ipaddress, json, math, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, wave, zipfile
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 HOME = os.path.expanduser(os.environ.get("CLAUDS_HOME", "~/.clauds"))
 MAX_FRAME = 12 << 20
 IMG_W, IMG_H = 384, 210
@@ -64,12 +64,33 @@ class Config:
 
     def keys(self):
         self.load()
-        ks = [bytes.fromhex(d["key"]) for d in self.d["devices"]] + ([bytes.fromhex(self.env_key)] if self.env_key else [])
+        ks = [bytes.fromhex(k) for d in self.d["devices"] for k in (d["key"], d.get("next")) if k] + ([bytes.fromhex(self.env_key)] if self.env_key else [])
         return {hashlib.sha256(b"id" + k).digest()[:8]: k for k in ks}
 
     def add_device(self, key, name):
         with self.change() as d:
             d["devices"].append({"key": key.hex(), "name": name, "added": time.strftime("%Y-%m-%d %H:%M")})
+
+    def key_due(self, key, stamp):
+        """Whether a console's key should change now: when it's new, and when the bridge or the app has been updated."""
+        return any(d["key"] == key.hex() and d.get("changed_for") != stamp for d in self.d["devices"])
+
+    def stage_key(self, key, new, stamp):
+        """Accepts the next key as well as this one. Both work until the console has used the new one."""
+        with self.change() as d:
+            for x in d["devices"]:
+                if x["key"] == key.hex():
+                    x["next"], x["next_for"] = new.hex(), stamp
+
+    def settle_key(self, key):
+        """The console connected with its next key, so the one before stops working. Returns True if that happened."""
+        if not any(d.get("next") == key.hex() for d in self.d["devices"]):
+            return False
+        with self.change() as d:
+            for x in d["devices"]:
+                if x.get("next") == key.hex():
+                    x["key"], x["changed_for"] = x.pop("next"), x.pop("next_for", "")
+        return True
 
     def console_config(self):
         key = self.env_key
@@ -283,7 +304,7 @@ P25519 = 2 ** 255 - 19
 
 
 def x25519(scalar, point):
-    """RFC 7748. Only used once per pairing, so a plain-Python ladder is fine."""
+    """RFC 7748. Only used with keys that are thrown away after one connection, so a plain-Python ladder is fine."""
     k = int.from_bytes(scalar, "little") & ~7 & (2 ** 255 - 1) | 2 ** 254
     u = int.from_bytes(point, "little") & (2 ** 255 - 1)
     x2, z2, x3, z3, swap = 1, 0, u, 1, 0
@@ -308,7 +329,12 @@ class Link:
     def __init__(self, r, w):
         self.r, self.w = r, w
 
-    async def handshake(self, keys):
+    hello = None
+    next = None  # what the pairing key becomes if it's changed. Both sides work it out, so it's never sent
+
+    async def handshake(self, keys, v2=False):
+        if v2:
+            return await self.handshake2(keys)
         hello = await self.r.readexactly(24)
         cn, sn, key = hello[:16], secrets.token_bytes(16), keys.get(hello[16:])
         if not key:
@@ -319,6 +345,23 @@ class Link:
             raise ValueError("wrong key")
         self.rx, self.tx = Channel(mac(key, b"c2s", cn, sn)), Channel(mac(key, b"s2c", cn, sn))
         self.key = key
+
+    async def handshake2(self, keys):
+        """Mixes the pairing key with one-time keys from both sides, so a recording can't be read later even with the pairing key."""
+        hello = await self.r.readexactly(56)
+        key, sk, sn = keys.get(hello[48:]), secrets.token_bytes(32), secrets.token_bytes(16)
+        if not key:
+            raise ValueError("this console isn't paired")
+        pk, shared = x25519(sk, (9).to_bytes(32, "little")), x25519(sk, hello[16:48])
+        if shared == bytes(32):
+            raise ValueError("bad one-time key")
+        s = mac(key, b"v2", shared, hello, sn, pk)
+        self.w.write(sn + pk + mac(s, b"srv", hello[:16], sn))
+        await self.w.drain()
+        if not hmac.compare_digest(await self.r.readexactly(32), mac(s, b"cli", hello[:16], sn)):
+            raise ValueError("wrong key")
+        self.rx, self.tx = Channel(mac(s, b"c2s", hello[:16], sn)), Channel(mac(s, b"s2c", hello[:16], sn))
+        self.key, self.next = key, mac(s, b"next key")
 
     async def recv(self):
         n = struct.unpack(">I", await self.r.readexactly(4))[0]
@@ -1294,7 +1337,27 @@ class Bridge:
     async def handle(self, typ, body):
         f = body.decode("utf-8", "replace").split("\0") if typ not in "VFC" else []
         c = self.chats.get(self.open_id)
+        if typ == "Z":  # the person unpaired it on the console
+            with self.cfg.change() as d:
+                had = len(d["devices"])
+                d["devices"] = [x for x in d["devices"] if self.link.key.hex() not in (x["key"], x.get("next"))]
+                gone = len(d["devices"]) < had
+            log("a console unpaired itself. " + ("Its key no longer works. Type p to pair again" if gone else "Its key was set with CLAUDS_KEY, so change it there"))
+            self.send("Z")
+            await self.link.w.drain()
+            return self.link.w.close()
+        if typ == "R" and f[0] == "1":  # the person asked for a new key
+            if not self.link.next or not any(x["key"] == self.link.key.hex() for x in self.cfg.d["devices"]):
+                return self.send("E", "This key can't be changed from here")
+            self.cfg.stage_key(self.link.key, self.link.next, VERSION + "/" + (self.link.hello[1] if self.link.hello and len(self.link.hello) > 1 else ""))
+            return self.send("R")
+        if typ == "R" and self.link.next and self.link.hello:  # it couldn't save a new key, so carry on with this one
+            self.link.next, typ, f = None, "H", self.link.hello
         if typ == "H":
+            self.link.hello, stamp = f, VERSION + "/" + (f[1] if len(f) > 1 else "")
+            if self.link.next and self.cfg.key_due(self.link.key, stamp):
+                self.cfg.stage_key(self.link.key, self.link.next, stamp)
+                return self.send("R")  # the console saves it and connects again
             self.send("I", socket.gethostname().split(".")[0], "1" if self.voice.stt else "0", "1" if self.voice.tts else "0", len(home_projects()))
             self.build = int(f[1]) if len(f) > 2 and f[1].isdigit() and f[2] == "cia" else None
             asyncio.create_task(self.offer_update())
@@ -1398,16 +1461,18 @@ class Bridge:
                 await asyncio.wait_for(self.pair(r, w, who), 130)
                 w.close()
                 return
-            if magic != b"CDS1":
+            if magic not in (b"CDS1", b"CDS2"):
                 raise ValueError("not a ClauDS console")
             keys = self.cfg.keys()
             if self.qr_key and time.time() < self.pair_until:
                 keys[hashlib.sha256(b"id" + self.qr_key).digest()[:8]] = self.qr_key
-            await asyncio.wait_for(link.handshake(keys), 10)
+            await asyncio.wait_for(link.handshake(keys, magic == b"CDS2"), 10)
             if link.key == self.qr_key:  # scanned: the first console to use the code gets it, and nobody after
                 self.cfg.add_device(self.qr_key, "Console paired from " + who)
                 self.close_pairing()
                 log("paired by QR code")
+            if self.cfg.settle_key(link.key):
+                log("this console has a new key, and the old one no longer works")
         except Exception as e:
             if isinstance(e, (asyncio.IncompleteReadError, ConnectionError)):
                 if time.time() - self.hung_up.get(who, 0) > 60:  # once a minute is plenty

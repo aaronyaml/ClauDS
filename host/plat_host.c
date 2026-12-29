@@ -17,7 +17,7 @@ static int app_i; int plat_apps_start(void) { app_i = 0; return 1; }
 int plat_apps_next(char *l, size_t cap) { if (app_i++ >= 150) return 0; if (app_i == 90) snprintf(l, cap, "Anemone3DS\tAstronautlevel\t000400000BB52E00\tCTR-P-ANEM\tv2048\tSD\n"); return 1; }
 static char typed[4000]; static int mic_on, tone_ms, spk_until; static uint32_t mic_t; static long played;
 uint32_t plat_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); static time_t s; if (!s) s = t.tv_sec; return (t.tv_sec - s) * 1000 + t.tv_nsec / 1000000 + 1; }
-void plat_random(void *p, size_t n) { int f = open("/dev/urandom", O_RDONLY); if (read(f, p, n) < 0) abort(); close(f); }
+int plat_random(void *p, size_t n) { int f = open("/dev/urandom", O_RDONLY); if (read(f, p, n) < 0) abort(); close(f); return !getenv("CLAUDS_WEAK"); }
 int plat_wifi(void) { return 1; }
 int plat_battery(int *c) { const char *b = getenv("CLAUDS_BATTERY"); *c = b && strchr(b, '+'); return b ? atoi(b) : 82; }
 int plat_keyboard(char *b, size_t cap, const char *h, int m) { (void)m; printf("keyboard: %s\n", h); if (!typed[0]) return 0; snprintf(b, cap, "%s", typed); typed[0] = 0; return 1; }

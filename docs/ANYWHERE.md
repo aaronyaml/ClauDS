@@ -32,4 +32,4 @@ key=<the same key>
 host=<server address>:4747
 ```
 
-Treat both secrets like passwords. Anyone with the token can use your Claude plan, and anyone with the key can ask Claude to work on that server. This is for your own use: Anthropic doesn't allow running other people's requests through one person's Claude plan.
+This key stays the same through updates, unlike one made by pairing. Treat both secrets like passwords. Anyone with the token can use your Claude plan, and anyone with the key can ask Claude to work on that server. This is for your own use: Anthropic doesn't allow running other people's requests through one person's Claude plan.

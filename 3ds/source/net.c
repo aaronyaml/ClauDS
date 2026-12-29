@@ -18,10 +18,19 @@
 int net_state; char net_error[96], net_detail[48];
 static struct sockaddr_in peer; static int stage, quick_fails, odd; /* stage: 1 connecting, 2 nothing exchanged yet, 3 talking */
 static uint8_t key[32]; static int fd = -1; static uint32_t t_start, t_recv, t_ping;
-static Channel tx, rx; static uint8_t cn[16];
+static Channel tx, rx; static uint8_t cn[16], esk[32], epk[32], kid[8];
+int net_v2, net_pinned, net_again; char net_next_key[65]; static int try_v1; /* bridges before 0.5.0 only know the first version */
 char net_pair_code[8], net_pair_key[65]; static int pairing; static uint8_t psk[32], ppk[32], pn[16], pk_master[32];
 typedef struct { uint8_t *p; size_t n, cap, off; } Buf;
 static Buf in, out;
+static uint8_t pool[32];
+void net_stir(const void *d, size_t n) { uint32_t t = plat_ms(); Sha256 s; sha256_init(&s); sha256_update(&s, pool, 32); sha256_update(&s, &t, sizeof t); sha256_update(&s, d, n); sha256_final(&s, pool); }
+static int random_bytes(uint8_t *p, size_t n) { /* n is 32 at most. XOR with the pool can't make good randomness worse */
+    static uint32_t count; uint8_t h[32]; int good = plat_random(p, n); count++;
+    HmacKey k; hmac_key(&k, pool, 32); hmac_parts(&k, (Part[]){{"out", 3}, {&count, sizeof count}}, 2, h); for (size_t i = 0; i < n; i++) p[i] ^= h[i];
+    net_stir("next", 4); return good;
+}
+static void wipe(void *p, size_t n) { volatile uint8_t *v = p; while (n--) *v++ = 0; }
 static uint8_t *room(Buf *b, size_t n) {
     if (b->off && b->off == b->n) b->off = b->n = 0;
     if (b->n + n > b->cap && b->off) { memmove(b->p, b->p + b->off, b->n - b->off); b->n -= b->off; b->off = 0; }
@@ -38,6 +47,7 @@ int net_set_key(const char *h) {
 }
 void net_close(void) { if (fd >= 0) { shutdown(fd, SHUT_RDWR); close(fd); } fd = -1; net_state = NET_OFF; in.n = in.off = out.n = out.off = 0; }
 static void fail(const char *m) {
+    net_again = net_state == NET_HANDSHAKE && !net_pinned && !try_v1; try_v1 = net_again;
     int e = errno; uint32_t took = plat_ms() - t_start; if (stage && stage < 3 && took < 2000) quick_fails++;
     snprintf(net_detail, sizeof net_detail, "code %d-%d, %lu ms%s", stage, e, (unsigned long)took, quick_fails > 1 ? ", retrying another way" : ""); stage = 0;
     net_close(); snprintf(net_error, sizeof net_error, "%s", m);
@@ -90,14 +100,21 @@ void net_sendf(char type, int nf, ...) {
 }
 int net_pending(void) { return out.n - out.off; }
 static void handshake(void) {
-    if (in.n - in.off < 48) return;
-    const uint8_t *sn = in.p + in.off, *proof = sn + 16; uint8_t t[32]; HmacKey k; hmac_key(&k, key, 32);
+    size_t need = net_v2 ? 80 : 48; if (in.n - in.off < need) return;
+    const uint8_t *sn = in.p + in.off, *proof = sn + need - 32; uint8_t t[32]; HmacKey k; hmac_key(&k, key, 32);
+    if (net_v2) { /* mix the pairing key with one-time keys, so recordings stay unreadable even if the pairing key gets out later */
+        uint8_t sh[32], zero[32] = {0}, s[32]; const uint8_t *spk = sn + 16; x25519(sh, esk, spk); wipe(esk, 32);
+        if (ct_equal(sh, zero, 32)) { fail("Key doesn't match the bridge"); return; }
+        hmac_parts(&k, (Part[]){{"v2", 2}, {sh, 32}, {cn, 16}, {epk, 32}, {kid, 8}, {sn, 16}, {spk, 32}}, 7, s); hmac_key(&k, s, 32); wipe(sh, 32); wipe(s, 32);
+    }
     hmac_parts(&k, (Part[]){{"srv", 3}, {cn, 16}, {sn, 16}}, 3, t);
     if (!ct_equal(t, proof, 32)) { fail("Key doesn't match the bridge"); return; }
     hmac_parts(&k, (Part[]){{"cli", 3}, {cn, 16}, {sn, 16}}, 3, t); raw(t, 32);
     hmac_parts(&k, (Part[]){{"c2s", 3}, {cn, 16}, {sn, 16}}, 3, t); channel_init(&tx, t);
     hmac_parts(&k, (Part[]){{"s2c", 3}, {cn, 16}, {sn, 16}}, 3, t); channel_init(&rx, t);
-    in.off += 48; net_state = NET_READY; quick_fails = 0; net_on_frame(1, "", 0); /* type 1: link is up */
+    if (net_v2) { hmac_parts(&k, (Part[]){{"next key", 8}}, 1, t); for (int i = 0; i < 32; i++) sprintf(net_next_key + 2 * i, "%02x", t[i]); }
+    wipe(t, 32); wipe(&k, sizeof k); try_v1 = 0;
+    in.off += need; net_state = NET_READY; quick_fails = 0; net_on_frame(1, "", 0); /* type 1: link is up */
 }
 static void pair_tick(uint32_t now) {
     const uint8_t *p = in.p + in.off;
@@ -145,12 +162,15 @@ void net_tick(uint32_t now) {
         if (c > 0) {
             stage = 2; t_recv = t_ping = t_start = now;
             if (pairing) { /* commit to our public key first, so nobody in the middle can hunt for a matching code */
-                uint8_t c[32]; Sha256 s; plat_random(psk, 32); plat_random(pn, 16); x25519(ppk, psk, X25519_BASE);
+                uint8_t c[32]; Sha256 s; if (!random_bytes(psk, 32)) { fail("Can't make a safe key. Scan the code instead"); return; }
+                random_bytes(pn, 16); x25519(ppk, psk, X25519_BASE);
                 sha256_init(&s); sha256_update(&s, "commit", 6); sha256_update(&s, ppk, 32); sha256_update(&s, pn, 16); sha256_final(&s, c);
                 raw("CDP1", 4); raw(c, 32); net_state = NET_PAIR_HELLO;
             } else {
                 uint8_t id[32]; Sha256 s; sha256_init(&s); sha256_update(&s, "id", 2); sha256_update(&s, key, 32); sha256_final(&s, id);
-                plat_random(cn, 16); raw("CDS1", 4); raw(cn, 16); raw(id, 8); net_state = NET_HANDSHAKE;
+                random_bytes(cn, 16); memcpy(kid, id, 8); net_v2 = net_pinned || !try_v1; net_next_key[0] = 0;
+                if (net_v2) { random_bytes(esk, 32); x25519(epk, esk, X25519_BASE); }
+                raw(net_v2 ? "CDS2" : "CDS1", 4); raw(cn, 16); if (net_v2) raw(epk, 32); raw(id, 8); net_state = NET_HANDSHAKE;
             }
         } else { if (c < 0 || now - t_start > 8000) fail("No answer from the bridge"); return; }
     }
