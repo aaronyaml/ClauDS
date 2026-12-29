@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "plat.h"
+#include "romfs.h"
 #include "crypto.h"
 const char *plat_sd = "sdmc:";
 u32 __stacksize__ = 256 * 1024; /* reading QR codes needs more than the default 32 KB */
@@ -163,15 +164,57 @@ const char *plat_internal(int twl) {
     if (!ok[twl]) ok[twl] = R_SUCCEEDED(archiveMount(twl ? ARCHIVE_NAND_TWL_FS : ARCHIVE_NAND_CTR_FS, fsMakePath(PATH_EMPTY, ""), N[twl]));
     return ok[twl] ? R[twl] : NULL;
 }
-uint32_t plat_game_err;
-const char *plat_game(uint64_t id, int update) {
-    static u64 open; static int open_up; if (id && open == id && open_up == update) return "game:";
-    if (open) romfsUnmount("game");
-    open = 0; plat_game_err = 0; if (!id) return NULL;
-    static const FS_MediaType M[] = {MEDIATYPE_SD, MEDIATYPE_GAME_CARD, MEDIATYPE_NAND}; Result r = 0;
-    for (int i = 0; i < (update ? 1 : 3); i++) { r = romfsMountFromTitle(update ? id | 0xE00000000ull : id, M[i], "game"); if (R_SUCCEEDED(r)) { open = id; open_up = update; return "game:"; } if (!i || R_SUMMARY(r) != RS_NOTFOUND) plat_game_err = r; }
-    return NULL;
+/* A game's files. The system's file service won't give one app another's RomFS, whatever permissions it has (0xD9004676).
+   The security processor will, and unlocks it on the way. Luma3DS lets an app talk to that: svcControlService shares the file service's own connection.
+   Only two things are ever opened over it, a title's contents and the RomFS inside, and both only for reading. */
+static Result __attribute__((naked, noinline)) share_service(u32 op, Handle *h, const char *name) { __asm__ volatile("svc 0xB0\n\tbx lr"); }
+const char *plat_game_err;
+static u64 game_id; static int game_up; static uint32_t game_used; static Handle pxi; static FSPXI_Archive game_ar; static FSPXI_File game_f; static u64 game_size;
+#define WINDOW 0x10000u /* the most read at once. Whole 4 KB blocks, into memory that starts on one */
+static u8 *win; static u64 win_at; static u32 win_n, win_max;
+static int game_fail(const char *step, Result r) { static char m[64]; snprintf(m, sizeof m, "%s %08lX", step, (unsigned long)r); plat_game_err = m; return 0; }
+static void game_close(void) {
+    rom_close(); if (game_f) FSPXI_CloseFile(pxi, game_f); if (game_ar) FSPXI_CloseArchive(pxi, game_ar); if (pxi) svcCloseHandle(pxi);
+    game_f = game_ar = 0; pxi = 0; game_id = 0; linearFree(win); win = NULL; win_n = 0;
 }
+int plat_game_read(uint64_t at, void *o, size_t n) {
+    u8 *q = o; if (!game_f || !win) return 0;
+    game_used = plat_ms();
+    while (n) {
+        if (!win_n || at < win_at || at >= win_at + win_n) {
+            u64 from = at & ~0xFFFull; u32 want = win_max, got = 0; if (game_size) { if (from >= game_size) return 0; if (want > game_size - from) want = game_size - from; }
+            win_n = 0; Result r = FSPXI_ReadFile(pxi, game_f, &got, from, win, want);
+            if (R_FAILED(r) && win_max > 0x1000) { win_max = 0x1000; continue; } /* one block at a time is slower, but asks less of the system */
+            if (R_FAILED(r) || got > want || from + got <= at) return game_fail("Read", r);
+            win_at = from; win_n = got;
+        }
+        size_t k = win_at + win_n - at; if (k > n) k = n; memcpy(q, win + (at - win_at), k); q += k; at += k; n -= k;
+    }
+    return 1;
+}
+static Result title_seed(u64 id, u32 *seed) { /* newer games have one more key, which the system keeps. fs:USER GetSeed, which libctru doesn't wrap */
+    u32 *c = getThreadCommandBuffer(); c[0] = 0x087B0080; c[1] = id; c[2] = id >> 32; Result r = svcSendSyncRequest(*fsGetSessionHandle());
+    if (R_SUCCEEDED(r)) r = c[1]; if (R_SUCCEEDED(r)) memcpy(seed, c + 2, 16); return r;
+}
+static int title_text(FS_MediaType m, u64 id, char *name, size_t ncap, char *by, size_t bcap);
+int plat_game(uint64_t id, int update) {
+    if (id && game_id == id && game_up == update) { game_used = plat_ms(); return 1; }
+    game_close(); plat_game_err = NULL; if (!id) return 0;
+    s64 v; if (R_FAILED(svcGetSystemInfo(&v, 0x10000, 0))) { plat_game_err = "this needs Luma3DS"; return 0; }
+    FS_MediaType m = MEDIATYPE_SD; char a[260], b[200];
+    if (!update) { static const FS_MediaType M[] = {MEDIATYPE_SD, MEDIATYPE_GAME_CARD, MEDIATYPE_NAND}; for (int i = 0; i < 3; i++) { a[0] = b[0] = 0; if (title_text(M[i], id, a, sizeof a, b, sizeof b)) { m = M[i]; break; } } }
+    u64 t = update ? id | 0xE00000000ull : id; u32 ap[4] = {(u32)t, t >> 32, m, 0};
+    u32 fp[9] = {0, 0, 0, 0x3F, 0}; /* the title's contents, the first of them, its RomFS, any kind of content (64 bits), then the seed */
+    if (R_FAILED(title_seed(t, fp + 5)) && (!update || R_FAILED(title_seed(id, fp + 5)))) memset(fp + 5, 0, 16);
+    if (!(win = linearMemAlign(WINDOW, 0x1000))) { plat_game_err = "not enough memory"; return 0; }
+    win_max = WINDOW; win_n = 0; game_size = 0; Result r = share_service(0, &pxi, "PxiFS0"); const char *e;
+    if (R_FAILED(r)) { pxi = 0; game_fail("Luma", r); }
+    else if (R_FAILED(r = FSPXI_OpenArchive(pxi, &game_ar, ARCHIVE_SAVEDATA_AND_CONTENT, (FS_Path){PATH_BINARY, sizeof ap, ap}))) { game_ar = 0; game_fail("Title", r); }
+    else if (R_FAILED(r = FSPXI_OpenFile(pxi, &game_f, game_ar, (FS_Path){PATH_BINARY, sizeof fp, fp}, FS_OPEN_READ, 0))) { game_f = 0; game_fail("Files", r); }
+    else { if (R_FAILED(FSPXI_GetFileSize(pxi, game_f, &game_size))) game_size = 0; if (!(e = rom_open())) { game_id = id; game_up = update; game_used = plat_ms(); return 1; } if (!plat_game_err) plat_game_err = e; }
+    game_close(); return 0;
+}
+static void game_idle(void) { if (game_id && plat_ms() - game_used > 60000) game_close(); }
 static u64 *app_ids; static u32 app_n[2], app_i;
 int plat_apps_start(void) {
     free(app_ids); app_ids = NULL; app_i = app_n[0] = app_n[1] = 0; if (R_FAILED(amInit())) return 0;
@@ -251,8 +294,8 @@ int main(void) {
         Input in = {keymap(hidKeysDown()), keymap(h), keymap(hidKeysUp()), lx, ly, c.dy};
         if (!app_frame(&in, plat_ms())) break;
         if (app_dirty) { app_dirty = 0; show(GFX_TOP, &app_top); show(GFX_BOTTOM, &app_bot); gfxFlushBuffers(); gfxSwapBuffers(); }
-        gspWaitForVBlank();
+        game_idle(); gspWaitForVBlank();
     }
-    plat_mic_stop(); if (micbuf) { micExit(); free(micbuf); } plat_cam_stop(); plat_play_stop();
+    game_close(); plat_mic_stop(); if (micbuf) { micExit(); free(micbuf); } plat_cam_stop(); plat_play_stop();
     if (have_snd) csndExit(); if (have_ps) psExit(); if (have_ac) acExit(); if (have_soc) socExit(); free(soc); gfxExit(); return 0;
 }

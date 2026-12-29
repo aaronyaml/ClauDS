@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks the security-critical parts: the C and Python crypto agree, bad peers are refused, and the SD card guard holds.
 Run with: python tests/test_link.py   (needs gcc)"""
-import asyncio, ctypes, hashlib, json, os, subprocess, sys, tempfile, time
+import asyncio, ctypes, hashlib, json, os, random, struct, subprocess, sys, tempfile, time
 R = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 T = tempfile.mkdtemp()
 os.environ["CLAUDS_HOME"] = os.path.join(T, "home")
@@ -11,9 +11,10 @@ sys.path.insert(0, os.path.join(R, "bridge"))
 import clauds_bridge as b
 
 with open(os.path.join(T, "stub.c"), "w") as f:
-    f.write('#include "plat.h"\nconst char *plat_sd = "%s/sd";\nuint32_t plat_ms(void) { static uint32_t n; return ++n; }\nconst char *plat_internal(int twl) { return twl ? 0 : "%s/nand"; }\nuint32_t plat_game_err; const char *plat_game(uint64_t id, int update) { return 0; }\n' % (T, T))
+    f.write('#include "plat.h"\n#include "romfs.h"\n#include <stdio.h>\nconst char *plat_sd = "%s/sd";\nuint32_t plat_ms(void) { static uint32_t n; return ++n; }\nconst char *plat_internal(int twl) { return twl ? 0 : "%s/nand"; }\nconst char *plat_game_err; static FILE *g;\nint plat_game(uint64_t id, int update) { if (!id) { rom_close(); if (g) fclose(g); g = 0; return 0; } if (g) return 1; return (g = fopen("%s/g.romfs", "rb")) && !(plat_game_err = rom_open()); }\n'
+            'int plat_game_read(uint64_t at, void *o, size_t n) { return g && !fseek(g, at, SEEK_SET) && fread(o, 1, n, g) == n; }\n' % (T, T, T))
 S = os.path.join(R, "3ds", "source")
-subprocess.check_call(["gcc", "-shared", "-fPIC", "-O1", "-std=gnu11", "-I" + S, S + "/crypto.c", S + "/sdcard.c", T + "/stub.c", "-o", T + "/lib.so"])
+subprocess.check_call(["gcc", "-shared", "-fPIC", "-O1", "-std=gnu11", "-I" + S, S + "/crypto.c", S + "/sdcard.c", S + "/romfs.c", T + "/stub.c", "-o", T + "/lib.so"])
 c = ctypes.CDLL(T + "/lib.so")
 n = 0
 
@@ -27,6 +28,42 @@ def ok(cond, what):
 
 def buf(x):
     return (ctypes.c_uint8 * len(x)).from_buffer_copy(x)
+
+
+def romfs(files, ivfc=True):
+    """A game's RomFS, laid out as the console's own tools do: hashes, then folder table, file table and data."""
+    N, dirs = 0xFFFFFFFF, {"": ([], [])}
+    for p in files:
+        parts = p.split("/")
+        for i in range(1, len(parts)):
+            d = "/".join(parts[:i])
+            if d not in dirs:
+                dirs[d] = ([], [])
+                dirs["/".join(parts[:i - 1])][0].append(d)
+        dirs["/".join(parts[:-1])][1].append(p)
+    pad = lambda x: x + bytes(-len(x) % 4)
+    name = lambda p: p.split("/")[-1].encode("utf-16-le")
+    at, fat, pos, end, data = {}, {}, 0, 0, b""
+    for d in dirs:
+        at[d], pos = pos, pos + 0x18 + len(pad(name(d)))
+    order = [f for d in dirs for f in dirs[d][1]]
+    for f in order:
+        fat[f], end = end, end + 0x20 + len(pad(name(f)))
+    after = lambda x, group, where: where[group[group.index(x) + 1]] if x != group[-1] else N
+    dt = ft = b""
+    for d, (sub, own) in dirs.items():
+        up = d.rpartition("/")[0] if d else ""
+        dt += struct.pack("<6I", at[up], after(d, dirs[up][0], at) if d else N, at[sub[0]] if sub else N, fat[own[0]] if own else N, N, len(name(d))) + pad(name(d))
+        for f in own:
+            data += bytes(-len(data) % 16)
+            ft += struct.pack("<IIQQII", at[d], after(f, own, fat), len(data), len(files[f]), N, len(name(f))) + pad(name(f))
+            data += files[f]
+    a, z = 0x28 + 4, 0x28 + 4 + len(dt) + 4
+    l3 = struct.pack("<10I", 0x28, 0x28, 4, a, len(dt), a + len(dt), 4, z, len(ft), z + len(ft)) + bytes(4) + dt + bytes(4) + ft + data
+    if not ivfc:
+        return l3
+    head = b"IVFC" + struct.pack("<II", 0x10000, 0x20) + bytes(0x40) + struct.pack("<I", 12) + bytes(0x10)
+    return head[:0x60] + bytes(0x1000 - 0x60) + l3
 
 
 # X25519: RFC 7748 vector, then C against Python on random input
@@ -89,6 +126,42 @@ ok(seen == [32768, 65536, 98304] and err.value is None and open(T + "/sd/3ds/A/b
 ok(c.sd_delete(b"/3ds/A/f.txt") is None and not os.path.exists(T + "/sd/3ds/A/f.txt"), "delete")
 ok(sorted(open(os.path.join(T, "sd/3ds/ClauDS/backup", f)).read() for f in os.listdir(T + "/sd/3ds/ClauDS/backup")) == ["one", "two"], "backups of both versions")
 
+# a game's own files
+c.sd_list.restype, c.sd_list.argtypes = ctypes.c_void_p, [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
+c.sd_exists.argtypes, c.plat_game.argtypes = [ctypes.c_char_p, ctypes.c_void_p], [ctypes.c_uint64, ctypes.c_int]
+G = b"game:/0004000000055D00"
+listed = lambda p: (lambda q: ctypes.string_at(q, size.value).decode() if q else None)(c.sd_list(G + p, ctypes.byref(size)))
+got = lambda p: (lambda q: ctypes.string_at(q, size.value) if q else None)(c.sd_read(G + p, ctypes.byref(size), 1 << 20))
+
+
+def game(image):
+    c.plat_game(0, 0)
+    with open(T + "/g.romfs", "wb") as f:
+        f.write(image)
+
+
+own = {"top.bin": os.urandom(5000), "msg/EU_English/m.dat": b"hello", "msg/EU_English/empty": b"", "msg/é日😀.txt": b"names", "z/a/b/c/deep.bin": os.urandom(70001)}
+for wrapped in (True, False):
+    game(romfs(own, wrapped))
+    ok(listed(b"/") == "msg/\nz/\ntop.bin\t5000\n" and listed(b"/msg") == "EU_English/\né日😀.txt\t5\n" and listed(b"/msg/EU_English/") == "m.dat\t5\nempty\t0\n", "a game's folders")
+    ok(all(got(b"/" + p.encode()) == d for p, d in own.items()), "a game's files read back the same")
+    ok(got(b"/top") is None and got(b"/top.bin/x") is None and got(b"/msg") is None and listed(b"/top.bin") is None and listed(b"/no") is None and c.sd_exists(G + b"/z/a", None) == 2, "what isn't there isn't found")
+rng, good = random.Random(4), bytearray(romfs({k: v[:40] for k, v in own.items()}))
+for i in range(3000):  # damaged on purpose: it may find nothing, but it can't crash or hang
+    bad = bytearray(good)
+    for _ in range(rng.randint(1, 6)):
+        k = rng.choice((rng.randrange(0x60), rng.randrange(0x1000, len(bad) - 4)))
+        bad[k:k + 4] = struct.pack("<I", rng.choice((0, 1, 4, 0xFFFFFFFF, 0x7FFFFFFF, 0xFFFFFFF0, rng.randrange(400), rng.getrandbits(32))))
+    game(bad[:rng.choice((len(bad), rng.randrange(len(bad))))])
+    listed(b"/"), listed(b"/msg/EU_English"), got(b"/z/a/b/c/deep.bin")
+ok(True, "damaged games are survived")
+c.plat_game(0, 0)
+
+# how much of the plan is used
+rows = b.usage_rows({"limits": [{"kind": "session", "percent": 33.8, "resets_at": "2020-01-01T10:00:00+00:00"}, {"kind": "weekly_all", "percent": 20, "resets_at": None}, {"kind": "weekly_scoped", "percent": 0, "scope": {"model": {"display_name": "Fable"}}}, {"kind": "new_thing", "percent": 5}, None, {"kind": "session"}]})
+ok([r[:2] for r in rows] == [("Session", "34"), ("Week", "20"), ("Fable", "0")] and rows[0][2].startswith("Resets ") and rows[1][2] == "", "usage: %r" % rows)
+ok([r[:2] for r in b.usage_rows({"five_hour": {"utilization": 7}, "seven_day": None, "seven_day_opus": {"utilization": 91.2}})] == [("Session", "7"), ("Opus", "91")] and b.usage_rows(None) == b.usage_rows({}) == [], "usage from older versions, or none")
+
 
 async def net():
     cfg = b.Config()
@@ -121,7 +194,7 @@ async def net():
         w.write(b"CDP1" + hashlib.sha256(b"commit" + pk + cn).digest())
         try:
             a = await asyncio.wait_for(r.readexactly(48), 3)
-        except asyncio.IncompleteReadError:
+        except (asyncio.IncompleteReadError, ConnectionError):
             return None
         if tamper:  # a different key from the one committed to
             pk = b.x25519(os.urandom(32), (9).to_bytes(32, "little"))
@@ -133,7 +206,7 @@ async def net():
         br.typed(answer)
         try:
             proof = await asyncio.wait_for(r.readexactly(32), 3)
-        except asyncio.IncompleteReadError:
+        except (asyncio.IncompleteReadError, ConnectionError):
             return None
         ok(proof == b.mac(m, b"bridge ok"), "the bridge proves itself")
         return b.mac(m, b"device key")
@@ -285,7 +358,7 @@ async def mods():
     srv, tools = await asyncio.start_server(br.client, "127.0.0.1", 0), await asyncio.start_server(br.mcp_client, "127.0.0.1", 0, limit=16 << 20)
     with open(card + "/3ds/ClauDS/config.txt", "w") as f:
         f.write("key=%s\nhost=127.0.0.1:%d\n" % (key.hex(), srv.sockets[0].getsockname()[1]))
-    env = {**os.environ, "CLAUDS_SD": card, "CLAUDS_GAME": T + "/game", "CLAUDS_MCP": "%d:%s" % (tools.sockets[0].getsockname()[1], br.mcp_token)}
+    env = {**os.environ, "CLAUDS_SD": card, "CLAUDS_GAME": T + "/game.romfs", "CLAUDS_MCP": "%d:%s" % (tools.sockets[0].getsockname()[1], br.mcp_token)}
 
     def make(folder, files):
         for p, d in files.items():
@@ -349,14 +422,12 @@ async def mods():
     good, t = await use(b"", "console_mod_install", folder="bad", title_id=game, reason="Test")
     ok(not good and "Nothing in that folder" in t, "a folder with nothing to load")
     inside = {"message/title.msbt": b"MsgStdBn" + os.urandom(3000), "message/empty.bin": b"", "stage/big.sarc": os.urandom(600000), **{"icons/%02d.bin" % i: os.urandom(i) for i in range(40)}}
-    for p, d in inside.items():
-        os.makedirs(os.path.dirname(T + "/game/" + p), exist_ok=True)
-        with open(T + "/game/" + p, "wb") as f:
-            f.write(d)
+    with open(T + "/game.romfs", "wb") as f:
+        f.write(romfs(inside))
     good, t = await use(b"", "console_game_files", title_id=game, folder="/", deep="true")
     ok(good and "/stage/big.sarc\t600000" in t and "/message/\n" in t, "a game's files can be listed: " + t[:200])
     good, t = await use(b"", "console_game_files", title_id=game, folder="/", update="true")
-    ok(not good and "D9004676" in t, "the system's own error reaches Claude: " + t)
+    ok(not good and "C8804478" in t, "the system's own error reaches Claude: " + t)
     good, t = await use(b"press B\n", "console_game_copy", title_id=game, paths="/message", reason="Test")
     ok(not good and "said no" in t and not os.path.exists(work + "/from-console/" + game), "a refused copy leaves nothing")
     good, t = await use(b"press A\n", "console_game_copy", title_id=game, paths="/message\n/stage/big.sarc\n/icons/", reason="Test")
@@ -368,7 +439,7 @@ async def mods():
         ok(not good, "can't copy " + p)
     good, t = await use(b"", "console_game_files", title_id="0004001000021000", folder="/")
     ok(not good, "system titles stay closed")
-    ok(tree(T + "/game") == inside, "and the game itself is unchanged")
+    ok(open(T + "/game.romfs", "rb").read() == romfs(inside), "and the game itself is unchanged")
     real, b.Bridge.fileop = b.Bridge.fileop, None
 
     async def stop(self, op, path, reason="", data=b""):  # the link drops halfway
@@ -386,6 +457,40 @@ async def mods():
     tools.close()
 
 asyncio.run(mods())
+
+
+async def usage():
+    """Claude Code's answer, through the bridge, to a console."""
+    fake = T + "/fake-claude"
+    with open(fake, "w") as f:
+        f.write("#!%s\nimport json, sys, os\nopen(%r, 'a').write('x')\nfor l in sys.stdin:\n    d = json.loads(l)\n    if d['request']['subtype'] == 'get_usage':\n        n = int(open(%r).read())\n"
+                "        print(json.dumps({'type': 'control_response', 'response': {'request_id': d['request_id'], 'response': {'rate_limits': {'limits': [{'kind': 'session', 'percent': n}]} if n else None}}}), flush=True)\n" % (sys.executable, T + "/asked", T + "/pct"))
+    os.chmod(fake, 0o755)
+    pct = lambda n: open(T + "/pct", "w").write(str(n))
+    pct(40)
+    br, sent = b.Bridge(b.Config()), []
+    br.claude = fake
+    br.send = lambda *a, raw=None: sent.append(a)
+    t = asyncio.create_task(br.watch_usage())
+    await asyncio.sleep(1.5)
+    ok(not os.path.exists(T + "/asked") and not sent, "nothing is asked while no console is connected")
+    br.link = object()
+    await asyncio.sleep(2)
+    ok(sent == [("U", "Session", "40", "")], "usage reaches the console: %r" % sent)
+    chat = br.chats["u" * 16] = b.Chat({"id": "u" * 16, "title": "U", "kind": "code", "msgs": []})
+    chat.running, br.usage_at = True, time.monotonic() - 50
+    await asyncio.sleep(1.5)
+    pct(41)
+    chat.running, br.usage_at = False, time.monotonic() - 10
+    await asyncio.sleep(2)
+    ok(sent[-1] == ("U", "Session", "41", "") and len(sent) == 2, "and again when an answer is done: %r" % sent)
+    pct(0)
+    br.usage_at = 0
+    await asyncio.sleep(2)
+    ok(len(sent) == 2 and br.usage, "one failed look keeps the last numbers")
+    t.cancel()
+
+asyncio.run(usage())
 
 
 async def deleting():

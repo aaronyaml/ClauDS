@@ -1,5 +1,6 @@
 #include "sdcard.h"
 #include "plat.h"
+#include "romfs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,21 +69,33 @@ int sd_can_write(const char *p) {
     for (int i = 0; WRITABLE[i]; i++) if (!strncasecmp(p, WRITABLE[i], strlen(WRITABLE[i])) && p[strlen(WRITABLE[i])]) return 1;
     return sd_is_mod(p);
 }
+/* Finds something inside a game, opening the game first if need be. */
+static int game_find(const char *p, RomEnt *e) { int up; const char *in = in_game(p, &up); return in && plat_game(strtoull(in - 16, NULL, 16), up) && rom_find(in, e); }
+static int is_game_path(const char *p) { return !strncasecmp(p, "game:", 5) || !strncasecmp(p, "update:", 7); }
 static char *full(const char *p, char *b, size_t n) { snprintf(b, n, "%s%s", plat_sd, p); return b; }
 static char *full_read(const char *p, char *b, size_t n) { /* the only way to internal storage: used for looking and reading, never for writing */
-    int twl; const char *in = inner(p, &twl), *root;
-    if (!in && (in = in_game(p, &twl))) { if (!(root = plat_game(strtoull(in - 16, NULL, 16), twl))) return NULL; snprintf(b, n, "%s%s", root, in); return b; }
+    int twl; const char *in = inner(p, &twl), *root; if (is_game_path(p)) return NULL; /* those go through game_find */
     if (!in) return full(p, b, n);
     if (!(root = plat_internal(twl))) return NULL;
     snprintf(b, n, "%s%s", root, in); return b;
 }
-int sd_exists(const char *p, long *size) { char b[320]; struct stat s; if (!full_read(p, b, sizeof b) || stat(b, &s)) return 0; if (size) *size = s.st_size; return S_ISDIR(s.st_mode) ? 2 : 1; }
+int sd_exists(const char *p, long *size) { char b[320]; struct stat s; RomEnt e; if (is_game_path(p)) { if (!game_find(p, &e)) return 0; if (size) *size = e.size; return e.dir ? 2 : 1; } if (!full_read(p, b, sizeof b) || stat(b, &s)) return 0; if (size) *size = s.st_size; return S_ISDIR(s.st_mode) ? 2 : 1; }
 int sd_mkdirs(const char *p) {
     char b[320]; full(p, b, sizeof b); size_t skip = strlen(plat_sd) + 1;
     for (char *s = b + skip; *s; s++) if (*s == '/') { *s = 0; mkdir(b, 0777); *s = '/'; }
     return 0;
 }
+static char *game_list(const char *p, size_t *n) {
+    RomEnt d, e; uint32_t it = 0; char name[256]; size_t cap = 4096, len = 0; int count = 0; if (!game_find(p, &d) || !d.dir) return NULL;
+    char *o = malloc(cap);
+    while (o && count++ < 5000 && rom_next(&d, &it, name, sizeof name, &e)) {
+        if (len + 300 > cap) { char *q = realloc(o, cap *= 2); if (!q) break; o = q; }
+        if (e.dir) len += snprintf(o + len, cap - len, "%s/\n", name); else len += snprintf(o + len, cap - len, "%s\t%llu\n", name, (unsigned long long)e.size);
+    }
+    *n = len; return o;
+}
 char *sd_list(const char *p, size_t *n) {
+    if (is_game_path(p)) return game_list(p, n);
     char b[320]; DIR *d = full_read(p, b, sizeof b) ? opendir(b) : NULL; if (!d) return NULL;
     size_t cap = 4096, len = 0; char *o = malloc(cap); struct dirent *e; int count = 0;
     while (o && (e = readdir(d)) && count++ < 5000) {
@@ -95,6 +108,7 @@ char *sd_list(const char *p, size_t *n) {
     closedir(d); *n = len; return o;
 }
 char *sd_read(const char *p, size_t *n, size_t max) {
+    if (is_game_path(p)) { RomEnt e; if (!game_find(p, &e) || e.dir || e.size > max) return NULL; char *o = malloc(e.size + 1); if (o && !rom_read(&e, 0, o, e.size)) { free(o); o = NULL; } *n = e.size; return o; }
     char b[320]; FILE *f = full_read(p, b, sizeof b) ? fopen(b, "rb") : NULL; if (!f) return NULL;
     fseek(f, 0, SEEK_END); long l = ftell(f); rewind(f);
     if (l < 0 || (size_t)l > max) { fclose(f); return NULL; }
@@ -236,12 +250,12 @@ int sd_mod_enabled(void) {
 }
 
 /* ---- copying a game's files to the computer: the list is agreed first, then their contents go one after the other ---- */
-static struct { char *list; const char *at; FILE *f; size_t left, total, done; char root[40]; } tk;
+static struct { char *list; const char *at; int open; RomEnt f; size_t left, total, done; char root[40]; } tk;
 static const char *take_line(const char *s, char *p, size_t cap) { /* one path in the game per line, starting with / */
     const char *e = strchr(s, '\n'); if (!e || *s != '/' || snprintf(p, cap, "%s%.*s", tk.root, (int)(e - s), s) >= (int)cap) return NULL;
     return e + 1;
 }
-void sd_take_end(void) { if (tk.f) fclose(tk.f); free(tk.list); memset(&tk, 0, sizeof tk); plat_game(0, 0); }
+void sd_take_end(void) { free(tk.list); memset(&tk, 0, sizeof tk); plat_game(0, 0); }
 const char *sd_take_start(const char *root, const char *list, char **sizes, size_t *total) {
     static char m[320]; char p[260]; int files = 0; size_t len = 0; long n; const char *s = list;
     sd_take_end(); snprintf(tk.root, sizeof tk.root, "%s", root); *sizes = malloc(strlen(list) * 6 + 16); if (!*sizes) return "Not enough memory";
@@ -249,7 +263,7 @@ const char *sd_take_start(const char *root, const char *list, char **sizes, size
     while (*s) {
         const char *e = NULL; const char *next = take_line(s, p, sizeof p);
         if (!next || !sd_can_read(p) || (*p != 'g' && *p != 'u')) e = "The list of files is wrong";
-        else if (sd_exists(p, &n) != 1) { if (plat_game_err) snprintf(m, sizeof m, "The console wouldn't open that game's files (%08lX)", (unsigned long)plat_game_err); else snprintf(m, sizeof m, "The game has no file called %s", p + strlen(root)); e = m; }
+        else if (sd_exists(p, &n) != 1) { if (plat_game_err) snprintf(m, sizeof m, "The console wouldn't open that game's files (%s)", plat_game_err); else snprintf(m, sizeof m, "The game has no file called %s", p + strlen(root)); e = m; }
         else if (++files > 5000 || (tk.total += n) > 1u << 30) e = "That's too much at once";
         if (e) { free(*sizes); *sizes = NULL; tk.total = 0; return e; }
         len += sprintf(*sizes + len, "%ld\n", n); s = next;
@@ -261,14 +275,14 @@ const char *sd_take_start(const char *root, const char *list, char **sizes, size
 int sd_take_data(char *o, size_t cap, size_t *n, size_t *done, const char **err) {
     *n = 0; *err = NULL; if (!tk.list) { *err = "Nothing is being copied"; return 1; }
     for (int files = 0; *n < cap && files < 16; ) {
-        if (!tk.f) {
-            char p[260]; long l; if (!*tk.at || tk.done == tk.total) break;
-            tk.at = take_line(tk.at, p, sizeof p); char b[320]; files++;
-            if (sd_exists(p, &l) != 1 || !full_read(p, b, sizeof b) || !(tk.f = fopen(b, "rb"))) { *err = "Couldn't read the game's files"; return 1; }
-            tk.left = l;
+        if (!tk.open) {
+            char p[260]; if (!*tk.at || tk.done == tk.total) break;
+            tk.at = take_line(tk.at, p, sizeof p); files++;
+            if (!game_find(p, &tk.f) || tk.f.dir) { *err = "Couldn't read the game's files"; return 1; }
+            tk.open = 1; tk.left = tk.f.size;
         }
-        size_t k = cap - *n < tk.left ? cap - *n : tk.left; if (k && fread(o + *n, 1, k, tk.f) != k) { *err = "Couldn't read the game's files"; return 1; }
-        *n += k; tk.left -= k; tk.done += k; if (!tk.left) { fclose(tk.f); tk.f = NULL; }
+        size_t k = cap - *n < tk.left ? cap - *n : tk.left; if (!rom_read(&tk.f, tk.f.size - tk.left, o + *n, k)) { *err = "Couldn't read the game's files"; return 1; }
+        *n += k; tk.left -= k; tk.done += k; if (!tk.left) tk.open = 0;
     }
     *done = tk.done; return tk.done == tk.total;
 }

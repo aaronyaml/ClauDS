@@ -36,10 +36,11 @@ int  plat_job_busy(void);
 void plat_job_wait(void);
 /* Internal storage, only ever opened for reading. Gives the prefix of its root, or NULL if it can't be opened. */
 const char *plat_internal(int twl); /* 0: 3DS side, 1: DSi side */
-/* A game's own data files (its RomFS), or its update's. Only ever read. Gives the prefix of the root, or NULL with the system's code in plat_game_err.
+/* A game's own data files (its RomFS), or its update's. Only ever read. 1 if it's open, or 0 with the reason in plat_game_err.
    The last one stays open; id 0 closes it. */
-const char *plat_game(uint64_t id, int update);
-extern uint32_t plat_game_err;
+int  plat_game(uint64_t id, int update);
+int  plat_game_read(uint64_t at, void *o, size_t n); /* raw bytes of the open one, for romfs.c. 1 if all of them were read */
+extern const char *plat_game_err;
 /* Lists installed titles one at a time, because each takes a moment. next returns 0 at the end, or 1 with a line (empty to skip). */
 int  plat_apps_start(void);
 int  plat_apps_next(char *line, size_t cap);

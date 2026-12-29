@@ -18,9 +18,9 @@
 Only the standard library is required. Pillow (images) and faster-whisper (voice) are optional.
 Uses whatever login Claude Code already has. Each person should run their own bridge.
 """
-import array, asyncio, calendar, contextlib, base64, hashlib, hmac, io, ipaddress, json, math, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, wave, zipfile
+import array, asyncio, calendar, contextlib, datetime, base64, hashlib, hmac, io, ipaddress, json, math, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, wave, zipfile
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 HOME = os.path.expanduser(os.environ.get("CLAUDS_HOME", "~/.clauds"))
 MAX_FRAME = 12 << 20
 IMG_W, IMG_H = 384, 210
@@ -792,6 +792,32 @@ class Sessions:
                 log("session sync:", repr(e))
 
 
+def usage_rows(limits):
+    """Claude Code's limits as [(name, percent, when it resets)]: the session, the week, then any model with a weekly limit of its own."""
+    rows = []
+    for x in (limits or {}).get("limits") or []:
+        if not isinstance(x, dict) or not isinstance(x.get("percent"), (int, float)):
+            continue
+        model = ((x.get("scope") or {}).get("model") or {}).get("display_name")
+        name = {"session": "Session", "weekly_all": "Week"}.get(x.get("kind")) or (x.get("kind") == "weekly_scoped" and model)
+        if name:
+            rows.append((str(name)[:20], str(round(x["percent"])), resets(x.get("resets_at"))))
+    if not rows:  # older versions of Claude Code
+        for k, name in (("five_hour", "Session"), ("seven_day", "Week"), ("seven_day_opus", "Opus"), ("seven_day_sonnet", "Sonnet")):
+            x = (limits or {}).get(k)
+            if isinstance(x, dict) and isinstance(x.get("utilization"), (int, float)):
+                rows.append((name, str(round(x["utilization"])), resets(x.get("resets_at"))))
+    return rows[:4]
+
+
+def resets(at):
+    try:
+        t = datetime.datetime.fromisoformat(str(at).replace("Z", "+00:00")).astimezone()
+    except ValueError:
+        return ""
+    return "Resets " + t.strftime("%H:%M" if t - datetime.datetime.now().astimezone() < datetime.timedelta(hours=20) else "%a %H:%M")
+
+
 class Bridge:
     def __init__(self, cfg):
         self.cfg, self.voice = cfg, Voice(cfg)
@@ -815,6 +841,7 @@ class Bridge:
         self.claude = os.environ.get("CLAUDS_CLAUDE") or shutil.which("claude") or next((p for p in (os.path.expanduser("~/.local/bin/claude"), os.path.expanduser("~/.claude/local/claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude") if os.path.exists(p)), None)
         self.hung_up = {}
         self.unauth, self.pair_until, self.pair_answer, self.pairing, self.qr_key = 0, 0, None, False, None
+        self.usage, self.usage_at = [], 0
         self.sync = Sessions(self)
 
     # ---- talking to the console
@@ -991,6 +1018,57 @@ class Bridge:
         asyncio.create_task(self.read_err(c, c.proc))
         asyncio.create_task(self.read_out(c, c.proc))
         self.write(c, {"type": "control_request", "request_id": "init", "request": {"subtype": "initialize", "hooks": None}})
+
+    # ---- how much of the plan's limits is used
+    async def read_usage(self):
+        """Asks Claude Code itself, which is signed in already. No model runs, no chat is made, and ClauDS never handles the login."""
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDS_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
+        if not os.environ.get("CLAUDS_USE_API_KEY"):
+            env.pop("ANTHROPIC_API_KEY", None), env.pop("ANTHROPIC_AUTH_TOKEN", None)
+        p = await asyncio.create_subprocess_exec(self.claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--no-session-persistence", "--settings", '{"disableAllHooks":true}',
+                                                 cwd=HOME, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, limit=16 << 20)
+        try:
+            for rid, req in (("init", {"subtype": "initialize", "hooks": None}), ("usage", {"subtype": "get_usage", "skip_behaviors": True})):
+                p.stdin.write(json.dumps({"type": "control_request", "request_id": rid, "request": req}).encode() + b"\n")
+
+            async def answer():
+                async for line in p.stdout:
+                    with contextlib.suppress(ValueError):
+                        r = json.loads(line).get("response") or {}
+                        if r.get("request_id") == "usage":
+                            return usage_rows((r.get("response") or {}).get("rate_limits"))
+                return []
+            return await asyncio.wait_for(answer(), 30)
+        finally:
+            if p.returncode is None:
+                p.kill()
+            await p.wait()
+
+    async def watch_usage(self):
+        """While a console is connected: every minute when Claude is working, every three when it isn't, and just after each answer."""
+        got, busy = 0, False
+        while True:
+            await asyncio.sleep(1)
+            if not self.link or not self.claude:
+                continue
+            was, busy = busy, any(c.running for c in self.chats.values())
+            if self.usage_at and time.monotonic() - self.usage_at < (5 if was and not busy else 60 if busy else 180):
+                continue
+            self.usage_at = time.monotonic()
+            try:
+                rows = await self.read_usage()
+            except Exception:
+                rows = []
+            if rows:
+                got = time.monotonic()
+            elif self.usage and time.monotonic() - got < 900:
+                continue  # one failed look: the last numbers are still about right
+            if rows != self.usage:
+                self.usage = rows
+                self.send_usage()
+
+    def send_usage(self):
+        self.send("U", *[x for row in self.usage for x in row])
 
     def write(self, c, obj):
         if c.proc and c.proc.returncode is None:
@@ -1359,6 +1437,10 @@ class Bridge:
                 self.cfg.stage_key(self.link.key, self.link.next, stamp)
                 return self.send("R")  # the console saves it and connects again
             self.send("I", socket.gethostname().split(".")[0], "1" if self.voice.stt else "0", "1" if self.voice.tts else "0", len(home_projects()))
+            if self.usage:
+                self.send_usage()
+            if time.monotonic() - self.usage_at > 30:
+                self.usage_at = 0  # look again now
             self.build = int(f[1]) if len(f) > 2 and f[1].isdigit() and f[2] == "cia" else None
             asyncio.create_task(self.offer_update())
         elif typ == "K":
@@ -1847,6 +1929,7 @@ class Bridge:
         asyncio.create_task(self.watch_exports())
         asyncio.create_task(self.watch_arrivals())
         asyncio.create_task(self.watch_updates())
+        asyncio.create_task(self.watch_usage())
         loop = asyncio.get_running_loop()
         if sys.stdin and not sys.stdin.closed:
             def reader():
@@ -1900,6 +1983,7 @@ Making a mod
 - Work out each file's format from its first bytes, not its name. Common ones: NARC, SARC and darc (archives), Yaz0 and LZ10/LZ11 (compression), MsgStdBn (text), CGFX (models and textures), CLIM and FLIM (images), CWAV and CSTM (sound), CFNT (fonts). Write small Python tools in the project to unpack and repack them, or use a well-known one after asking the user.
 - Before changing anything, prove the tools: unpack and repack an untouched file and check the result is identical, or at least decodes the same. Keep the size, format, alignment and compression the game expects.
 - Keep the originals in from-console/ untouched. Build the mod in its own folder with only changed files, at the same path under romfs/, then use console_mod_install. The user tries it in the game and tells you what they see: you can't see the game yourself, so never say it works before they do.
+- If a game's files won't open, tell the user the exact message, code included. Changing ClauDS's permissions doesn't help: it already reads them through Luma3DS.
 - The game's program code (.code) can't be read through ClauDS. For a code patch, the user can dump code.bin with GodMode9. Make code.ips from the original and changed copies, and be clear that a wrong patch will crash that game until the mod is removed.
 - Don't make up cheat codes or memory addresses. They depend on the exact version of the game.
 - The copied files belong to the game's makers. They're for this user's own mod: don't publish or upload them, or commit them to a public repository. Share only a patch or files the user made."""

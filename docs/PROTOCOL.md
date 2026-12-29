@@ -57,6 +57,10 @@ The bridge uses the operating system's secure generator. The console uses its ow
 
 **Not provided:** protection from someone who controls your computer or has your SD card. The connection is protected between the console and your computer. From there, Claude Code talks to Anthropic over its own encrypted connection.
 
+## Usage
+
+The bridge sends `U` with a name, a percentage and a note for each limit on the person's Claude plan, up to four, such as `Session`, `34`, `Resets 22:50`. An empty frame clears them. It asks Claude Code (`get_usage` on its stream-json input), so ClauDS never handles the login and no model runs.
+
 ## Discovery
 
 While no console is connected, the bridge broadcasts `"CDSB" || port(2) || pairing(1) || computer name` to UDP 4748 every two seconds. It's only a hint about where to connect, and proves nothing.
@@ -72,3 +76,5 @@ Requests to change the SD card go bridge → console as `f` (ID, operation, path
 `modoff` moves a game's mods to the backup folder. `modback` swaps the newest backup in. Both ask first. `patching` reports whether Luma's game patching is on.
 
 To make a mod, Claude needs the game's own files. `list` and `read` accept `game:/<title ID>/path`, or `update:/` for the game's update. `modtake` asks to copy several: its path is `game:/<title ID>` and its data has one file path on each line. Once approved, it answers with each file's size, then every `takedata` returns the next piece of their contents, joined in that order.
+
+The console's file service refuses one app another's RomFS (`0xD9004676`), whatever permissions it has. ClauDS uses Luma3DS's `svcControlService` to share that service's connection to the security processor (`PxiFS0`). That connection could do much more, so `main.c` opens only a title's contents and the RomFS inside, both with the read flag alone, and has no call that writes over it.

@@ -1,6 +1,7 @@
 /* Runs the console app on a desktop for tests. Reads a script from stdin:
    press <keys> | hold <keys> <ms> | touch <x> <y> | wait <ms> | type <text> | shot <file> | mic <ms-of-tone> | quit */
 #include "plat.h"
+#include "romfs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +11,14 @@
 #include <fcntl.h>
 const char *plat_sd = "./sd";
 const char *plat_internal(int twl) { return twl ? NULL : getenv("CLAUDS_NAND"); }
-uint32_t plat_game_err; const char *plat_game(uint64_t id, int update) { plat_game_err = 0xD9004676; return id == 0x0004000000055D00ull && !update ? getenv("CLAUDS_GAME") : NULL; }
+/* CLAUDS_GAME: a RomFS image that stands in for the one game this console has */
+const char *plat_game_err; static FILE *game_f;
+int plat_game_read(uint64_t at, void *o, size_t n) { return game_f && !fseek(game_f, at, SEEK_SET) && fread(o, 1, n, game_f) == n; }
+int plat_game(uint64_t id, int update) {
+    if (id && game_f) return 1; if (game_f) { rom_close(); fclose(game_f); game_f = NULL; } plat_game_err = NULL; if (!id) return 0;
+    if (id != 0x0004000000055D00ull || update || !getenv("CLAUDS_GAME") || !(game_f = fopen(getenv("CLAUDS_GAME"), "rb"))) { plat_game_err = "Title C8804478"; return 0; }
+    if ((plat_game_err = rom_open())) { fclose(game_f); game_f = NULL; return 0; } return 1;
+}
 static size_t up_n, up_done; static const void *up_d; int plat_can_update(void) { return !getenv("CLAUDS_3DSX"); }
 const char *plat_update_start(const void *d, size_t n) { up_d = d; up_n = n; up_done = 0; return NULL; }
 int plat_update_step(size_t *done, const char **err) { usleep(20000); up_done += 32768; if (up_done > up_n) up_done = up_n; *done = up_done; *err = NULL; if (up_done < up_n) return 0; FILE *f = fopen("installed.cia", "wb"); fwrite(up_d, 1, up_n, f); fclose(f); return 1; }

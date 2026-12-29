@@ -16,8 +16,8 @@ Canvas app_top = {400, 240, top_px, 0, 0, 400, 240}, app_bot = {320, 240, bot_px
 int app_dirty = 1;
 #define T (&app_top)
 #define B (&app_bot)
-#define VERSION "0.7.0"
-#define BUILD "15" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
+#define VERSION "0.8.0"
+#define BUILD "16" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
 #define OWN_TITLE 0x000400000FC1D500ull
 #define ELL "\xe2\x80\xa6"
 
@@ -298,7 +298,7 @@ static void file_request(char *d, size_t n) { /* id, op, path, reason, data... *
     }
     if (!strcmp(op, "list")) {
         if (!sd_can_read(path)) { file_say(id, 0, "That path isn't allowed."); return; }
-        size_t l; char *o = sd_list(path, &l); if (o) file_reply(id, 1, o, l); else { char m[100] = "No such folder."; if (*path != '/' && plat_game_err && strncasecmp(path, "nand:", 5) && strncasecmp(path, "twl:", 4)) snprintf(m, sizeof m, "The console wouldn't open that game's files (%08lX).", (unsigned long)plat_game_err); file_say(id, 0, m); } free(o); return;
+        size_t l; char *o = sd_list(path, &l); if (o) file_reply(id, 1, o, l); else { char m[100] = "No such folder."; if (*path != '/' && plat_game_err && strncasecmp(path, "nand:", 5) && strncasecmp(path, "twl:", 4)) snprintf(m, sizeof m, "The console wouldn't open that game's files (%s).", plat_game_err); file_say(id, 0, m); } free(o); return;
     }
     if (!strcmp(op, "update")) { /* path is the version */
         if (!plat_can_update()) { file_say(id, 0, "Only the HOME Menu version can update itself."); return; }
@@ -370,10 +370,13 @@ static int save_config(void); static void change_key(void); static void forget_p
 static void ask_list(void) { net_sendf('L', 2, "code", "all"); /* sessions, and any chats kept from before or sent from claude.ai */ }
 static void go(int s) { screen = s; app_dirty = 1; }
 static void open_chat(const char *id) { char b[40]; snprintf(b, sizeof b, "%s", id); net_sendf('O', 1, b); }
+/* How much of each Claude limit is used: the session, the week, and any model with its own. The bridge sends them, or none if it can't tell. */
+typedef struct { char name[24], note[32]; int pct; } Use;
+static Use use[4]; static int nuse;
 void net_on_frame(char type, char *d, size_t n) {
     char *p = d, *end = d + n; app_dirty = 1;
     switch (type) {
-    case 1: if (key_asked == 2) toast("This console has a new key"); key_asked = 0;
+    case 1: nuse = 0; if (key_asked == 2) toast("This console has a new key"); key_asked = 0;
         if (net_v2 && !net_pinned) { net_pinned = 1; save_config(); }
         net_sendf('H', 3, "1", BUILD, plat_can_update() ? "cia" : "3dsx"); if (chat_id[0]) open_chat(chat_id); ask_list(); if (screen == S_CONNECT) go(chat_id[0] ? S_CHAT : S_LIST); break;
     case 'I': snprintf(bridge_name, sizeof bridge_name, "%s", split(&p, end)); has_stt = *split(&p, end) == '1'; has_tts = *split(&p, end) == '1'; break;
@@ -418,6 +421,7 @@ void net_on_frame(char type, char *d, size_t n) {
     case 'W': tk_done = 1; break;
     case 'f': file_request(d, n); break;
     case 'E': toast(d); break;
+    case 'U': nuse = 0; while (p < end && nuse < 4) { Use *u = use + nuse++; snprintf(u->name, sizeof u->name, "%s", split(&p, end)); u->pct = atoi(split(&p, end)); u->pct = u->pct < 0 ? 0 : u->pct > 100 ? 100 : u->pct; snprintf(u->note, sizeof u->note, "%s", split(&p, end)); } break;
     case 'R': change_key(); break;
     case 'Z': forget_pairing("Unpaired"); break;
     case 'D': displaced = 1; net_close(); snprintf(net_error, sizeof net_error, "Another console is using the bridge"); go(S_CONNECT); break;
@@ -512,6 +516,21 @@ static int battery(Canvas *c, int right, int y) { /* returns the x where it star
     int f = batt * 15 / 100; if (f < 1) f = 1; gfx_rect(c, x + 2, y + 6, f, 6, batt_ch ? BLUE : low ? BAD : INK);
     gfx_text(c, &font_ui, x + 25, y, k, s, -1); return x;
 }
+#define VIEW_H (nuse ? 198 : 217) /* the transcript's height: the limits take a line under it */
+static void use_bar(int x, int y, int w, int h, int pct) { gfx_rrect(T, x, y, w, h, h / 2, LINE); int f = w * pct / 100; if (pct && f < h) f = h; if (f) gfx_rrect(T, x, y, f, h, h / 2, pct >= 75 ? BAD : BLUE); }
+static void draw_use_line(void) {
+    if (!nuse) return;
+    gfx_rect(T, 0, 221, 400, 19, BG); gfx_rect(T, 0, 221, 400, 1, LINE); int w = 384 / nuse;
+    for (int i = 0; i < nuse; i++) { char s[8]; snprintf(s, sizeof s, "%d%%", use[i].pct); int x = 8 + i * w, r = x + w - (i < nuse - 1 ? 14 : 0), pw = gfx_textw(&font_ui, s, -1), lw = gfx_textw(&font_ui, use[i].name, -1), most = r - x - pw - 26; if (lw > most) lw = most;
+        gfx_text_fit(T, &font_ui, x, 222, lw + 1, DIM, use[i].name); use_bar(x + lw + 6, 229, r - x - lw - pw - 12, 5, use[i].pct); gfx_text(T, &font_ui, r - pw, 222, use[i].pct >= 75 ? BAD : INK, s, -1); }
+}
+static void draw_use_cards(void) {
+    if (!nuse) return;
+    int w = (376 + 8) / nuse;
+    for (int i = 0; i < nuse; i++) { char s[8]; snprintf(s, sizeof s, "%d%%", use[i].pct); int x = 12 + i * w, k = w - 8; gfx_rrect(T, x, 180, k, 54, 9, SURF);
+        int pw = gfx_textw(&font_ui_b, s, -1); gfx_text_fit(T, &font_ui_b, x + 10, 183, k - pw - 26, INK, use[i].name); gfx_text(T, &font_ui_b, x + k - 10 - pw, 183, use[i].pct >= 75 ? BAD : INK, s, -1);
+        use_bar(x + 10, 204, k - 20, 6, use[i].pct); gfx_text_fit(T, &font_ui, x + 10, 213, k - 20, DIM, use[i].note); }
+}
 static void draw_scrollbar(int h, int view, int y0, int pos) { if (h <= view) return; int bh = view * view / h; if (bh < 16) bh = 16; gfx_rrect(T, 395, y0 + (view - bh) * pos / (h - view), 3, bh, 1, LINE); }
 static void draw_transcript(int y0, int h) {
     int th = total_h(), max = th > h ? th - h : 0; if (follow || scroll > max) scroll = max; if (scroll < 0) scroll = 0;
@@ -591,11 +610,12 @@ static void draw_list(void) {
     top_bar("ClauDS", net_state == NET_READY ? bridge_name : "Reconnecting" ELL);
     if (sel > 0 && sel <= nitem) {
         Item *i = items + sel - 1; gfx_text_fit(T, &font_title, 12, 32, 376, INK, i->title); gfx_text_fit(T, &font_ui, 12, 68, 376, DIM, i->sub);
-        static Doc d; doc_layout(&d, i->preview, DOC_MARKDOWN, 376); gfx_clip(T, 0, 90, 400, 146); doc_draw(T, &d, i->preview, 12, 92, 376); gfx_noclip(T);
+        static Doc d; doc_layout(&d, i->preview, DOC_MARKDOWN, 376); gfx_clip(T, 0, 90, 400, nuse ? 86 : 146); doc_draw(T, &d, i->preview, 12, 92, 376); gfx_noclip(T);
     } else {
-        mark(20, 66); gfx_text(T, &font_title, 96, 74, INK, "Build something", -1);
-        gfx_text(T, &font_ui, 96, 110, DIM, "Claude Code, working in your own project folders.", -1);
+        int y = nuse ? 48 : 66; mark(20, y); gfx_text(T, &font_title, 96, y + 8, INK, "Build something", -1);
+        gfx_text(T, &font_ui, 96, y + 44, DIM, "Claude Code, working in your own project folders.", -1);
     }
+    draw_use_cards();
     int vis = 5; if (sel - list_scroll >= vis) list_scroll = sel - vis + 1; if (sel < list_scroll) list_scroll = sel;
     gfx_clip(B, 0, 6, 320, 206);
     for (int k = 0; k <= nitem; k++) {
@@ -619,7 +639,8 @@ static void draw_projects(void) {
 static void draw_chat(void) {
     top_bar(chat_title[0] ? chat_title : "New chat", link_text());
     if (!nmsg) { gfx_text_center(T, &font_title, 0, 90, 400, INK, chat_code ? "What are we building?" : "What's on your mind?"); }
-    else draw_transcript(23, 217);
+    else draw_transcript(23, VIEW_H);
+    draw_use_line();
     const Opt *xo = OPT + (chat_code ? 0 : 1); button(8, 6, 68, 26, "Back", "B", 0); button(82, 6, 118, 26, xo->label[opt_i(xo)], "X", 0); button(206, 6, 106, 26, "Settings", "SEL", 0);
     if ((running || sending) && !draft[0]) { /* what Claude is doing right now */
         gfx_rrect(B, 8, 40, 304, 92, 10, SURF); gfx_text(B, &font_ui_b, 18, 45, INK, sending ? "Sending" ELL : spin(), -1);
@@ -657,7 +678,7 @@ static void draw_camera(void) {
     else { gfx_circle(B, 160, 92, 50, INK); gfx_circle(B, 160, 92, 43, BG); gfx_circle(B, 160, 92, 38, INK); gfx_text_center(B, &font_ui_b, 110, 84, 100, BG, "A"); button(20, 170, 136, 44, "Cancel", "B", 0); button(164, 170, 136, 44, "Flip", "X", 0); }
 }
 static void draw_talk(void) {
-    top_bar(chat_title[0] ? chat_title : "Talk mode", link_text()); draw_transcript(23, 217);
+    top_bar(chat_title[0] ? chat_title : "Talk mode", link_text()); draw_transcript(23, VIEW_H); draw_use_line();
     static const char *const L[] = {"Tap to talk", "Listening", "Thinking", "Speaking"}; static const char *const H[] = {"or press A", "Tap when you're done, or just pause", "Tap to stop", "Tap to interrupt"};
     int r = 54, cx = 160, cy = 96;
     if (tk == TK_LISTEN) { int e = level / 60; if (e > 18) e = 18; gfx_circle(B, cx, cy, r + 6 + e, 0xD9E1F5); }
@@ -711,7 +732,7 @@ static void draw_card(void) {
 static void send_draft(void) { if (net_state != NET_READY) { toast("Not connected yet"); return; } photos = 0; net_sendf('S', 1, draft); memcpy(unsent, draft, sizeof unsent); /* kept until the bridge confirms */ draft[0] = 0; sending = !running; follow = 1; }
 static void write_draft(void) { plat_keyboard(draft, sizeof draft, chat_code ? "Describe a task" : "Message Claude", 1); app_dirty = 1; }
 static void scroll_input(const Input *in, int *pos) { int v = 0; if (in->held & K_UP) v = -5; if (in->held & K_DOWN) v = 5; if (in->stick_y > 30 || in->stick_y < -30) v = -in->stick_y / 14; if (v) { *pos += v; if (*pos < 0) *pos = 0; app_dirty = 1; } }
-static void chat_scroll(const Input *in) { int o = scroll; scroll_input(in, &scroll); if (scroll != o) { int max = total_h() - 217; follow = scroll >= max; } if (in->down & K_RIGHT) { follow = 1; app_dirty = 1; } if (in->down & K_LEFT) { show_steps = !show_steps; app_dirty = 1; } }
+static void chat_scroll(const Input *in) { int o = scroll; scroll_input(in, &scroll); if (scroll != o) { int max = total_h() - VIEW_H; follow = scroll >= max; } if (in->down & K_RIGHT) { follow = 1; app_dirty = 1; } if (in->down & K_LEFT) { show_steps = !show_steps; app_dirty = 1; } }
 static int list_nav(const Input *in, int n) {
     static uint32_t rep; int d = 0;
     if (in->down & (K_UP | K_DOWN)) { d = in->down & K_UP ? -1 : 1; rep = now_ms + 350; } else if ((in->held & (K_UP | K_DOWN)) && now_ms > rep) { d = in->held & K_UP ? -1 : 1; rep = now_ms + 90; }

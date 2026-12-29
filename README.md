@@ -98,6 +98,8 @@ Pair at home first. After that it works from any Wi-Fi, as long as your computer
 | **START** | Quit | | | |
 | **D-pad** | Move | Scroll. Left shows each step Claude took | Scroll or move | Scroll |
 
+**How much Claude is left?** The top screen shows how much of your session and weekly limits you've used, plus any model with its own limit, like Fable. It keeps up while Claude works, and turns red at 75%.
+
 Deleting a session never touches your project's files, and a copy of the conversation stays in `~/.clauds/deleted` on your computer. Chats from claude.ai are deleted from ClauDS for good, but stay on claude.ai.
 
 ## Mods

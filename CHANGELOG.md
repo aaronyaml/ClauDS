@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0
+
+- See how much of your Claude plan you've used: the session, the week, and any model with its own weekly limit, such as Fable. All of them show at once, on the start screen and under every chat, and keep up while Claude works.
+- Fixed: looking inside a game failed with `D9004676`. The console's file service never gives one app another's files, whatever its permissions, so ClauDS now reads them through Luma3DS. Still only ever reading.
+
 ## 0.7.0
 
 - Make your own mods: Claude can look through the files of a game you have and, once you approve the list, copy the ones it needs to your computer to work on. Games are only ever read.
