@@ -16,8 +16,8 @@ Canvas app_top = {400, 240, top_px, 0, 0, 400, 240}, app_bot = {320, 240, bot_px
 int app_dirty = 1;
 #define T (&app_top)
 #define B (&app_bot)
-#define VERSION "0.2.0"
-#define BUILD "10" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
+#define VERSION "0.3.0"
+#define BUILD "11" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
 #define OWN_TITLE 0x000400000FC1D500ull
 #define ELL "\xe2\x80\xa6"
 
@@ -27,9 +27,9 @@ static int screen = S_CONNECT;
 static uint32_t now_ms;
 typedef struct { char role; char *text; size_t n, cap; Doc doc; int kind; char id[24]; int iw, ih; uint16_t *px; int asked, stale; } Msg;
 static Msg *msgs; static int nmsg, capmsg;
-typedef struct { char *id, *title, *sub, *preview; int running; } Item;
-static Item items[200]; static int nitem, sel, list_scroll, tab, list_loaded; static char *list_buf;
-static char *proj[80]; static int nproj, nhomeproj, proj_loaded; static char *proj_buf;
+typedef struct { char *id, *title, *sub, *preview; int running, chat; /* not a Code session */ } Item;
+static Item items[200]; static int nitem, sel, list_scroll, list_loaded; static char *list_buf;
+static char *proj[80]; static int nproj, proj_loaded; static char *proj_buf;
 static int displaced; /* another console took over; wait for the user before reconnecting */
 static char chat_id[40], chat_title[80], chat_model[24], chat_mode[24], chat_effort[16]; static int chat_code, running, sending;
 static char draft[4000], unsent[4000], status[96]; static uint32_t status_until;
@@ -309,18 +309,18 @@ static void file_request(char *d, size_t n) { /* id, op, path, reason, data... *
 
 /* ---- network ---- */
 static char *split(char **p, char *end) { char *s = *p; if (s > end) return ""; *p = s + strlen(s) + 1; return s; }
-static void ask_list(void) { net_sendf('L', 1, tab ? "code" : "home"); }
+static void ask_list(void) { net_sendf('L', 2, "code", "all"); /* sessions, and any chats kept from before or sent from claude.ai */ }
 static void go(int s) { screen = s; app_dirty = 1; }
 static void open_chat(const char *id) { char b[40]; snprintf(b, sizeof b, "%s", id); net_sendf('O', 1, b); }
 void net_on_frame(char type, char *d, size_t n) {
     char *p = d, *end = d + n; app_dirty = 1;
     switch (type) {
     case 1: net_sendf('H', 3, "1", BUILD, plat_can_update() ? "cia" : "3dsx"); if (chat_id[0]) open_chat(chat_id); ask_list(); if (screen == S_CONNECT) go(chat_id[0] ? S_CHAT : S_LIST); break;
-    case 'I': snprintf(bridge_name, sizeof bridge_name, "%s", split(&p, end)); has_stt = *split(&p, end) == '1'; has_tts = *split(&p, end) == '1'; nhomeproj = atoi(split(&p, end)); break;
+    case 'I': snprintf(bridge_name, sizeof bridge_name, "%s", split(&p, end)); has_stt = *split(&p, end) == '1'; has_tts = *split(&p, end) == '1'; break;
     case 'l': {
         char *q = malloc(n + 1); if (!q) break;
         memcpy(q, d, n + 1); free(list_buf); list_buf = q; p = q; end = q + n; nitem = 0; list_loaded = 1;
-        while (p < end && nitem < 200) { Item *i = items + nitem++; i->id = split(&p, end); i->title = split(&p, end); i->sub = split(&p, end); i->preview = split(&p, end); i->running = *split(&p, end) == '1'; }
+        while (p < end && nitem < 200) { Item *i = items + nitem++; i->id = split(&p, end); i->title = split(&p, end); i->sub = split(&p, end); i->preview = split(&p, end); const char *f = split(&p, end); i->running = *f == '1'; i->chat = *f && f[1] == 'h'; }
         if (sel > nitem) sel = nitem;
         break; }
     case 'p': { char *q = malloc(n + 1); if (!q) break; memcpy(q, d, n + 1); free(proj_buf); proj_buf = q; p = q; end = q + n; nproj = 0; proj_loaded = 1; while (p < end && nproj < 80) proj[nproj++] = split(&p, end); break; }
@@ -471,42 +471,40 @@ static void draw_connect(void) {
     gfx_text_center(B, &font_ui, 0, 220, 320, DIM, "START to quit");
 }
 #define ROW 40
-static char del_id[40], del_title[80]; /* the chat you're being asked about deleting */
+static int del_chat; static char del_id[40], del_title[80]; /* the chat you're being asked about deleting */
 static void draw_delete(void) {
-    top_bar("Delete this chat?", net_state == NET_READY ? "" : "Reconnecting" ELL); gfx_text_fit(T, &font_title, 12, 52, 376, INK, del_title);
-    static Doc d; const char *t = "It goes for good, with its pictures, from this console and your computer. Nothing changes on claude.ai."; doc_layout(&d, t, DOC_UI, 370); doc_draw(T, &d, t, 12, 94, 370);
+    top_bar(del_chat ? "Delete this chat?" : "Delete this session?", net_state == NET_READY ? "" : "Reconnecting" ELL); gfx_text_fit(T, &font_title, 12, 52, 376, INK, del_title);
+    static Doc d; const char *t = del_chat ? "It goes for good, with its pictures, from this console and your computer. Nothing changes on claude.ai." : "The conversation goes from this console and from Claude Code on your computer. Your project's files stay as they are.\n\nYour computer keeps a copy in ~/.clauds/deleted."; doc_layout(&d, t, DOC_UI, 370); doc_draw(T, &d, t, 12, 94, 370);
     button(20, 62, 280, 56, "Delete", "A", 1); button(20, 128, 280, 56, "Keep it", "B", 0);
 }
 static void draw_list(void) {
     if (del_id[0]) { draw_delete(); return; }
-    top_bar(tab ? "Code" : "Home", net_state == NET_READY ? bridge_name : "Reconnecting" ELL);
+    top_bar("ClauDS", net_state == NET_READY ? bridge_name : "Reconnecting" ELL);
     if (sel > 0 && sel <= nitem) {
         Item *i = items + sel - 1; gfx_text_fit(T, &font_title, 12, 32, 376, INK, i->title); gfx_text_fit(T, &font_ui, 12, 68, 376, DIM, i->sub);
         static Doc d; doc_layout(&d, i->preview, DOC_MARKDOWN, 376); gfx_clip(T, 0, 90, 400, 146); doc_draw(T, &d, i->preview, 12, 92, 376); gfx_noclip(T);
     } else {
-        mark(20, 66); gfx_text(T, &font_title, 96, 74, INK, tab ? "Build something" : "What's on your mind?", -1);
-        gfx_text(T, &font_ui, 96, 110, DIM, tab ? "Claude Code, working in your own project folders." : list_loaded && !nitem ? "Chats you start here are kept here." : "Chat and web search. Talk or type.", -1);
-        if (!tab && list_loaded && !nitem) gfx_text(T, &font_ui, 96, 130, DIM, "For claude.ai chats, tell Claude's desktop app:", -1), gfx_text(T, &font_ui_b, 96, 150, INK, "Send my recent chats to ClauDS", -1);
+        mark(20, 66); gfx_text(T, &font_title, 96, 74, INK, "Build something", -1);
+        gfx_text(T, &font_ui, 96, 110, DIM, "Claude Code, working in your own project folders.", -1);
     }
-    gfx_rrect(B, 8, 6, 304, 32, 12, SURF); gfx_rrect(B, tab ? 162 : 10, 8, 148, 28, 10, INK);
-    gfx_text_center(B, &font_ui_b, 10, 13, 148, tab ? INK : BG, "Home"); gfx_text_center(B, &font_ui_b, 162, 13, 148, tab ? BG : INK, "Code");
-    int vis = 4; if (sel - list_scroll >= vis) list_scroll = sel - vis + 1; if (sel < list_scroll) list_scroll = sel;
-    gfx_clip(B, 0, 44, 320, 168);
+    int vis = 5; if (sel - list_scroll >= vis) list_scroll = sel - vis + 1; if (sel < list_scroll) list_scroll = sel;
+    gfx_clip(B, 0, 6, 320, 206);
     for (int k = 0; k <= nitem; k++) {
-        int y = 46 + (k - list_scroll) * ROW; if (y < 0 || y > 240) continue;
+        int y = 8 + (k - list_scroll) * ROW; if (y < 0 || y > 205) continue;
         if (k == sel) gfx_rrect(B, 8, y, 304, ROW - 2, 10, SURF);
-        if (!k) { gfx_text(B, &font_ui_b, 20, y + 10, BLUE, tab ? "+  New code session" : "+  New chat", -1); continue; }
+        if (!k) { gfx_text(B, &font_ui_b, 20, y + 10, BLUE, "+  New session", -1); continue; }
         Item *i = items + k - 1; gfx_text_fit(B, &font_ui_b, 20, y + 3, i->running ? 200 : 276, INK, i->title); gfx_text_fit(B, &font_ui, 20, y + 20, 276, DIM, i->sub);
         if (i->running) gfx_text(B, &font_ui, 250, y + 4, BLUE, "Working", -1);
     }
-    gfx_noclip(B); gfx_text_center(B, &font_ui, 0, 219, 320, DIM, !list_loaded ? "Loading" ELL : !tab && sel > 0 ? "A open    Y delete    X switch tab    START quit" : "A open    X switch tab    START quit");
+    gfx_noclip(B); gfx_text_center(B, &font_ui, 0, 219, 320, DIM, !list_loaded ? "Loading" ELL : sel > 0 && sel <= nitem ? "A open    Y delete    START quit" : "A open    START quit");
 }
 static void draw_projects(void) {
-    int h = !tab, n = nproj + h; top_bar(tab ? "New code session" : "New chat", bridge_name); gfx_text(T, &font_title, 12, 60, INK, "Which project?", -1);
-    static Doc d; const char *t = tab ? "These are project folders on your computer. Claude can read the one you pick, and asks here before it changes a file or runs a command." : "Claude follows the instructions of the project you pick. Files kept in the project on claude.ai aren't included."; doc_layout(&d, t, DOC_UI, 370); doc_draw(T, &d, t, 12, 100, 370);
+    int n = nproj; top_bar("New session", bridge_name); gfx_text(T, &font_title, 12, 60, INK, "Which project?", -1);
+    static Doc d; const char *t = "These are project folders on your computer. Claude can read the one you pick, and asks here before it changes a file or runs a command."; doc_layout(&d, t, DOC_UI, 370); doc_draw(T, &d, t, 12, 100, 370);
     int vis = 5; if (sel - list_scroll >= vis) list_scroll = sel - vis + 1; if (sel < list_scroll) list_scroll = sel;
-    for (int k = list_scroll; k < n && k < list_scroll + vis; k++) { int y = 8 + (k - list_scroll) * ROW; if (k == sel) gfx_rrect(B, 8, y, 304, ROW - 2, 10, SURF); gfx_text_fit(B, &font_ui_b, 20, y + 10, 276, k < h ? BLUE : INK, k < h ? "No project" : proj[k-h]); }
-    if (tab && !nproj) gfx_text_center(B, &font_ui, 0, 90, 320, DIM, proj_loaded ? "No projects yet. Restart the bridge to set them up." : "Loading" ELL);
+    for (int k = list_scroll; k < n && k < list_scroll + vis; k++) { int y = 8 + (k - list_scroll) * ROW; if (k == sel) gfx_rrect(B, 8, y, 304, ROW - 2, 10, SURF); gfx_text_fit(B, &font_ui_b, 20, y + 10, 276, INK, proj[k]); }
+    if (!nproj) gfx_text_center(B, &font_ui, 0, 90, 320, DIM, proj_loaded ? "No projects yet. On your computer, run:" : "Loading" ELL);
+    if (!nproj && proj_loaded) gfx_text_center(B, &font_mono, 0, 112, 320, INK, "clauds_bridge.py sync on");
     gfx_text_center(B, &font_ui, 0, 219, 320, DIM, "A choose    B back");
 }
 static void draw_chat(void) {
@@ -537,7 +535,7 @@ static void draw_settings(void) {
     if (set_sel == 3) { name = "Tool steps"; val = show_steps ? "Shown" : "Summed up"; help = show_steps ? "Every command and file Claude touches is listed in the chat." : "Tool runs show as one line, like \"Read a file, ran 5 commands\". Press Left on the D-pad in a chat to open them."; }
     if (set_sel < 3) { const Opt *o = OPT + set_sel; int i = opt_i(o); name = o->name; val = o->label[i]; help = o->help[i]; }
     gfx_text(T, &font_ui, 14, 46, DIM, name, -1); gfx_text_fit(T, set_sel < 4 ? &font_title : &font_serif_b, 14, 62, 372, INK, val); doc_layout(&d, help, DOC_MARKDOWN, 372); doc_draw(T, &d, help, 14, 104, 372);
-    if (!set_sel && !chat_code) gfx_text(T, &font_ui, 14, 160, DIM, "Modes only matter in Code. Home can't change files.", -1);
+    if (!set_sel && !chat_code) gfx_text(T, &font_ui, 14, 160, DIM, "This chat has no project folder, so it can't change files.", -1);
     gfx_text(T, &font_ui, 14, 216, DIM, "ClauDS " VERSION ", unofficial. SD card changes always ask, in every mode.", -1);
     for (int k = 0; k < 5; k++) { int y = 6 + k * 41, on = k == set_sel; gfx_rrect(B, 8, y, 304, 37, 10, on ? INK : SURF); Color f = on ? BG : INK; const char *v = k < 3 ? OPT[k].label[opt_i(OPT + k)] : k == 3 ? show_steps ? "Shown" : "Summed up" : "Change" ELL;
         gfx_text(B, &font_ui_b, 20, y + 10, f, k < 3 ? OPT[k].name : k == 3 ? "Tool steps" : "Bridge address", -1); gfx_text(B, &font_ui, 296 - gfx_textw(&font_ui, v, -1), y + 11, f, v, -1); }
@@ -709,15 +707,13 @@ static void input(const Input *in) {
             else if ((in->down & K_A) || pressed_y(in, 20, 62, 280, 56)) { if (net_state != NET_READY) toast("Not connected yet"); else { net_sendf('D', 1, del_id); del_id[0] = 0; } app_dirty = 1; }
             break;
         }
-        if ((in->down & K_Y) && !tab && sel > 0 && sel <= nitem) { snprintf(del_id, sizeof del_id, "%s", items[sel-1].id); snprintf(del_title, sizeof del_title, "%s", items[sel-1].title); app_dirty = 1; break; }
-        int nt = tab; if (in->down & K_X) nt = !tab; if (in->down & (K_L | K_LEFT)) nt = 0; if (in->down & (K_R | K_RIGHT)) nt = 1; if (pressed_y(in, 8, 4, 152, 36)) nt = 0; if (pressed_y(in, 160, 4, 152, 36)) nt = 1;
-        if (nt != tab) { tab = nt; sel = list_scroll = nitem = list_loaded = 0; ask_list(); app_dirty = 1; break; }
-        list_nav(in, nitem + 1); int k = touch_row(in, 46, nitem + 1); if (k >= 0) sel = k; if (in->down & K_A) k = sel; if (k < 0) break;
+        if ((in->down & K_Y) && sel > 0 && sel <= nitem) { del_chat = items[sel-1].chat; snprintf(del_id, sizeof del_id, "%s", items[sel-1].id); snprintf(del_title, sizeof del_title, "%s", items[sel-1].title); app_dirty = 1; break; }
+        list_nav(in, nitem + 1); int k = touch_row(in, 8, nitem + 1); if (k >= 0) sel = k; if (in->down & K_A) k = sel; if (k < 0) break;
         app_dirty = 1; if (net_state != NET_READY) { toast("Reconnecting" ELL); break; }
-        if (k > 0) open_chat(items[k-1].id); else if (tab || nhomeproj) { net_sendf('P', 1, tab ? "code" : "home"); sel = list_scroll = nproj = proj_loaded = 0; go(S_PROJECTS); } else net_sendf('N', 2, "home", ""); break; }
+        if (k > 0) open_chat(items[k-1].id); else { net_sendf('P', 1, "code"); sel = list_scroll = nproj = proj_loaded = 0; go(S_PROJECTS); } break; }
     case S_PROJECTS: {
-        int h = !tab, n = nproj + h; list_nav(in, n); int k = touch_row(in, 8, n); if (in->down & K_A) k = sel; /* in Home, the first row is a chat outside any project */
-        if (k >= 0 && k < n && proj_loaded) { if (net_state != NET_READY) toast("Not connected yet"); else { net_sendf('N', 2, tab ? "code" : "home", k < h ? "" : proj[k-h]); sel = 0; } } if (in->down & K_B) { sel = list_scroll = 0; go(S_LIST); } break; }
+        int n = nproj; list_nav(in, n); int k = touch_row(in, 8, n); if (in->down & K_A) k = sel;
+        if (k >= 0 && k < n && proj_loaded) { if (net_state != NET_READY) toast("Not connected yet"); else { net_sendf('N', 2, "code", proj[k]); sel = 0; } } if (in->down & K_B) { sel = list_scroll = 0; go(S_LIST); } break; }
     case S_CHAT: {
         chat_scroll(in);
         int yb = pressed_y(in, 8, 140, 148, 44);

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- One list instead of Home and Code. Everything you start is a Claude Code session. Chats you already had, or sent from claude.ai, are in the same list.
+- Delete any of them with Y. Deleting a Code session keeps your project's files, and a copy of the conversation in `~/.clauds/deleted`.
+
 ## 0.2.0
 
 - Updates come from GitHub. The bridge notices a new release while it's running, and asks in its window and on the console. Updating from the console updates both. Updating from the window updates the bridge, then the console offers its own.

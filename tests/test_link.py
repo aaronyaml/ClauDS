@@ -193,9 +193,9 @@ async def deleting():
     for c in (a, z, k):
         br.save(c)
     f = lambda c: os.path.exists(os.path.join(br.dir, c.id + ".json"))
-    for bad in ("c" * 16, "../../x", "", "nope"):
+    for bad in ("../../x", "", "nope"):
         await br.handle("D", bad.encode())
-    ok(f(a) and f(z) and f(k) and len(br.chats) == 3, "only Home chats can be deleted")
+    ok(f(a) and f(z) and f(k) and len(br.chats) == 3, "only a listed chat can be deleted")
     await br.handle("D", b"a" * 16)
     ok(not f(a) and a.id not in br.chats, "a deleted chat is gone")
     ok(not os.path.exists(img) and not os.path.exists(log_), "so are its pictures and transcript")
@@ -203,6 +203,27 @@ async def deleting():
     br.add(a, "a", "late reply")
     ok(not f(a), "a late reply doesn't bring it back")
     ok(a.id not in b.Bridge(b.Config()).chats, "it stays gone after a restart")
+
+    s2, proj = "77777777-2222-3333-4444-555555555555", T + "/myproject"
+    os.makedirs(proj)
+    t2 = T + "/cc/projects/x/" + s2 + ".jsonl"
+    with open(t2, "w") as f_:
+        f_.write('{"type":"user","cwd":"%s","message":{"content":"Build it"}}\n' % proj)
+    with br.cfg.change() as d:
+        d["sync"] = True
+    br.sync.scan()
+    l = next(x for x in br.chats.values() if x.session == s2)
+    said, br.send = [], lambda t, *a, **k_: said.append((t, a))
+    await br.handle("D", l.id.encode())
+    ok(l.id in br.chats and os.path.exists(t2) and "In use" in said[0][1][0], "a session in use on the computer isn't deleted")
+    os.utime(t2, (1, 1))
+    await br.handle("D", l.id.encode())
+    br.sync.scan()
+    ok(l.id not in br.chats and not os.path.exists(t2) and "Build it" in open(b.HOME + "/deleted/x/" + s2 + ".jsonl").read() and os.path.isdir(proj), "a deleted session leaves the list, with a copy kept and the project untouched")
+    await br.handle("D", b"c" * 16)
+    ok(not f(k) and f(z) and os.path.exists(keep), "sessions started on the console can be deleted too")
+    with br.cfg.change() as d:
+        d["sync"] = False
 
 asyncio.run(deleting())
 
@@ -248,6 +269,21 @@ def updating():
     ok(re.search(r'#define BUILD "(\d+)"', src)[1] == re.search(r"RemasterVersion: (\d+)", rsf)[1] and re.search(r'#define VERSION "(.+?)"', src)[1] == b.VERSION, "version numbers agree everywhere")
     ok(b.cia_build(b"") == 0 and b.cia_build(os.urandom(20000)) == 0, "junk isn't an update")
 updating()
+
+
+def one_list():
+    br, sent = b.Bridge(b.Config()), []
+    br.sync.scan = lambda *a: None
+    br.send = lambda t, *f, **k: sent.append((t, f))
+    br.chats = {i: b.Chat({"id": i, "title": i, "kind": k, "updated": t}) for i, k, t in (("h", "home", 1), ("c", "code", 2))}
+    rows = lambda: [(f[k], f[k + 4]) for t, f in sent[-1:] for k in range(0, len(f), 5)]
+    asyncio.run(br.handle("L", b"code\0all"))
+    ok(rows() == [("c", "0"), ("h", "0h")], "one list has everything, and marks which aren't sessions")
+    asyncio.run(br.handle("L", b"code"))
+    ok(rows() == [("c", "0")], "older apps still get their Code tab")
+    asyncio.run(br.handle("L", b"home"))
+    ok(rows() == [("h", "0")], "older apps still get their Home tab")
+one_list()
 
 
 def fake_app(build):

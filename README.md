@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/img/social.png" alt="ClauDS: an unofficial Claude Code client for the 3DS, showing a chat and a permission request"></p>
+<p align="center"><img src="docs/img/social.png" alt="ClauDS: an unofficial Claude Code client for the 3DS, showing the session list and a chat"></p>
 
 <p align="center"><b>ClauDS</b> is pronounced <b>"Claudius"</b> (CLAW-dee-us)</p>
 
@@ -18,8 +18,9 @@ How it fits together:
 
 ## What it does
 
-- **Home:** chat with web search. Bring over your claude.ai chats and projects from a data export.
-- **Code:** Claude Code in your own project folders, found automatically. Start sessions, or pick up ones already on your computer and watch them update live.
+<p align="center"><img src="docs/img/screens.png" alt="The session list, a chat, a permission request, a question with buttons, and talk mode"></p>
+
+- **Sessions:** Claude Code in your own project folders, found automatically. Start sessions, or pick up ones already on your computer and watch them update live.
 - **Talk mode:** speak, pause, and hear the answer. Then it listens again.
 - **Permissions on the console:** see exactly what will run or change, then A to allow or B to refuse.
 - **Questions:** Claude's choices become buttons. You can also type or speak your own answer.
@@ -51,7 +52,7 @@ It waits for Claude to finish before it restarts. Type `u` to check right away. 
 
 **Code projects and sessions:** the first time it starts, the bridge asks whether to show everything you've used Claude Code for on this computer. If you'd rather pick, say no and share folders one at a time with `python3 bridge/clauds_bridge.py add ~/code/my-project`.
 
-**claude.ai chats:** when the bridge first starts, say yes to the desktop app connector, then quit and reopen Claude's desktop app. In any chat there, say **"Send my recent chats to ClauDS"**. Claude finds them and puts them in the Home tab while the bridge runs. Run it again whenever you want newer ones. Claude can often see only parts of older chats, and those are marked. Turn it off with `python3 bridge/clauds_bridge.py desktop off`.
+**claude.ai chats:** when the bridge first starts, say yes to the desktop app connector, then quit and reopen Claude's desktop app. In any chat there, say **"Send my recent chats to ClauDS"**. Claude finds them and adds them to the list on your console while the bridge runs. Run it again whenever you want newer ones. Claude can often see only parts of older chats, and those are marked. Turn it off with `python3 bridge/clauds_bridge.py desktop off`.
 
 **Everything, word for word (optional):** use a data export instead. On claude.ai, open **Settings > Privacy > Export data**. Save the download from the email to your Downloads folder. The bridge finds it: type `i` and press Enter in its window to bring it in. An export can come as several files, so save them all. If you only get a small `manifest.json`, open the links inside it one at a time in the browser where you're signed in to claude.ai. Links may work only once and expire after 24 hours. After that, later exports come in by themselves within a minute of landing in Downloads, with no copies.
 
@@ -69,7 +70,7 @@ To update by hand (needed once from 0.1.9 or older), install the new `ClauDS.cia
 |---|---|---|---|---|
 | **A** | Write, or send | **Allow** | Choose | Start or finish talking |
 | **B** | Back | **Refuse** | Skip | Back to typing |
-| **X** | Cycle mode (Code) or model (Home) | Next page | Next answer | |
+| **X** | Cycle mode | Next page | Next answer | |
 | **Y** (hold) | Dictate | | Speak an answer | |
 | **L** | Talk mode | | | |
 | **R** | Photo, or stop Claude | | | |
@@ -77,7 +78,7 @@ To update by hand (needed once from 0.1.9 or older), install the new `ClauDS.cia
 | **D-pad, Circle Pad** | Scroll | Scroll | Move | Scroll |
 | **D-pad left** | Open or fold tool steps | | | |
 
-In the main list, X switches between Home and Code, Y deletes the selected Home chat (it asks first), and START quits.
+The main list has your Claude Code sessions, plus any chats sent from claude.ai. New sessions always run in a project folder. Y deletes the selected one (it asks first), and START quits. Deleting a session also removes it from Claude Code on your computer, but never touches your project's files, and a copy of the conversation is kept in `~/.clauds/deleted`. Move it back to the same folder in `~/.claude/projects` to restore it. Other chats are deleted for good.
 
 Commands and file reads are summed up in one line, like "Read a file, ran 5 commands". D-pad left opens them. They start folded each time you open the app. The console's battery is shown at the top right.
 
