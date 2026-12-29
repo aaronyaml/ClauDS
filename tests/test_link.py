@@ -318,6 +318,30 @@ def updates():
     dig = "sha256:" + hashlib.sha256(b"data").hexdigest()
     ok(b.release_file(a(b.DOWNLOADS + "v9/f", dig), "f") == b"data" and refused(b.release_file, a(b.DOWNLOADS + "v9/f", "sha256:0"), "f") and refused(b.release_file, a(b.DOWNLOADS + "v9/f", None), "f") and refused(b.release_file, a("https://example.com/f", dig), "f"), "downloads need the right place and checksum")
 
+    import json
+    job = lambda name, end="success", app="github-actions": {"name": name, "app": {"slug": app}, "status": "completed" if end else "in_progress", "conclusion": end}
+    def checks(*jobs):
+        b.download = lambda url, most=0: json.dumps({"check_runs": jobs}).encode()
+        return b.checks_passed("9.0.0")
+    ok(checks(job("app"), job("tests")) is True, "a release that passed its checks can be offered")
+    ok(checks(job("app"), job("tests", "failure")) is False and checks(job("app"), job("tests"), job("app", "cancelled")) is False, "a release that failed can't")
+    ok(checks() is None and checks(job("app")) is None and checks(job("app"), job("tests", None)) is None and checks(job("app"), job("tests", app="other")) is None, "nor one whose checks are missing or still going")
+
+    async def gate():
+        br, said, keep_ = b.Bridge(b.Config()), [], (b.latest_release, b.checks_passed, b.release_file, b.plan_update, b.log)
+        state = [None]
+        b.latest_release, b.checks_passed, b.release_file, b.plan_update = lambda: ("9.0.0", {}), lambda v: state[0], lambda *a: pack("9.0.0"), lambda v: (None, "")
+        b.log = lambda *a: said.append(" ".join(map(str, a)))
+        for s_ in (None, None, False, False):
+            state[0] = s_
+            await br.check_updates()
+        held = br.update is None and not said
+        state[0] = True
+        await br.check_updates()
+        b.latest_release, b.checks_passed, b.release_file, b.plan_update, b.log = keep_
+        ok(held and br.update["version"] == "9.0.0" and "available" in said[0], "nobody hears about a release until its checks pass")
+    asyncio.run(gate())
+
     def folder(name):
         d = T + "/" + name + "/bridge"
         os.makedirs(d)

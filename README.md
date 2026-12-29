@@ -8,7 +8,7 @@ Chat, talk out loud, take photos, and run real coding sessions from a handheld. 
 
 **Unofficial.** Not made, endorsed or supported by Anthropic or Nintendo. It uses your own Claude plan through Claude Code, so you don't need an API key.
 
-**Early days.** It installs and connects on a New 2DS XL, but most testing so far has been in an emulator. Expect rough edges, and please [report them](https://github.com/aaronyaml/ClauDS/issues).
+**Tested on a real New 2DS XL.** Every update is tried on one. Other 3DS and 2DS models should work but haven't been tested, so please [report any problems](https://github.com/aaronyaml/ClauDS/issues).
 
 How it fits together:
 
@@ -43,7 +43,7 @@ Get `ClauDS.cia` from the [latest release](https://github.com/aaronyaml/ClauDS/r
 
 No working camera? Put both on the same Wi-Fi and choose **Compare a code**: check that both show the same six digits and say yes on each. To pair another console later, type `p` in the bridge window.
 
-**Updates:** while it runs, the bridge checks this repository's releases every 10 minutes. When there's a new version, it asks in its window and on your console:
+**Updates:** while it runs, the bridge checks this repository's releases every minute. When there's a new version, and GitHub's build and tests passed for it, it asks in its window and on your console:
 
 - **Update on the console:** the app installs over Wi-Fi, then the bridge updates and restarts itself.
 - **Type `y` in the bridge window:** the bridge updates and restarts, then your console offers its own update.

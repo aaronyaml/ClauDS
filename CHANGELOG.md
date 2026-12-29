@@ -4,6 +4,8 @@
 
 - One list instead of Home and Code. Everything you start is a Claude Code session. Chats you already had, or sent from claude.ai, are in the same list.
 - Delete any of them with Y. Deleting a Code session keeps your project's files, and a copy of the conversation in `~/.clauds/deleted`.
+- Updates show up by themselves within about a minute, without reopening the app.
+- An update is only offered once GitHub's build and tests have passed for it.
 
 ## 0.2.0
 

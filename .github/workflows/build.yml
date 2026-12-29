@@ -2,7 +2,7 @@ name: build
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
-jobs:
+jobs:  # bridges only offer a release once "app" and "tests" have passed, so don't rename them
   app:
     runs-on: ubuntu-latest
     container: devkitpro/devkitarm

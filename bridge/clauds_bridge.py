@@ -18,7 +18,7 @@
 Only the standard library is required. Pillow (images) and faster-whisper (voice) are optional.
 Uses whatever login Claude Code already has. Each person should run their own bridge.
 """
-import array, asyncio, calendar, contextlib, base64, hashlib, hmac, io, ipaddress, json, math, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, wave, zipfile
+import array, asyncio, calendar, contextlib, base64, hashlib, hmac, io, ipaddress, json, math, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, wave, zipfile
 
 VERSION = "0.3.0"
 HOME = os.path.expanduser(os.environ.get("CLAUDS_HOME", "~/.clauds"))
@@ -94,8 +94,11 @@ def cia_build(d):
 # ---------------------------------------------------------------- updates from GitHub releases
 RELEASES = "https://api.github.com/repos/aaronyaml/ClauDS/releases/latest"
 DOWNLOADS = "https://github.com/aaronyaml/ClauDS/releases/download/"
+CHECKS = "https://api.github.com/repos/aaronyaml/ClauDS/commits/v%s/check-runs?per_page=100"
+MUST_PASS = {"app", "tests"}  # the jobs in .github/workflows/build.yml
 SOURCE = "https://github.com/aaronyaml/ClauDS.git"
-UPDATE_EVERY = 600  # seconds
+NEWEST = "https://github.com/aaronyaml/ClauDS/releases/latest"  # redirects to the newest release, without the API's hourly limit
+UPDATE_EVERY, RETRY_EVERY = 60, 240  # seconds
 PARTS = ("qrcodegen.py", "start-mac.command", "ClauDS.cia", "clauds_bridge.py")  # what's in ClauDS-bridge.zip
 
 
@@ -104,21 +107,47 @@ def version_of(s):
     return tuple(map(int, m.groups())) if m else ()
 
 
-def download(url, most=20 << 20):
+def trusted():
     ctx = ssl.create_default_context()
     if not ctx.cert_store_stats()["x509_ca"] and os.path.exists("/etc/ssl/cert.pem"):  # some Mac Pythons come without certificates
         ctx.load_verify_locations("/etc/ssl/cert.pem")
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ClauDS"}), timeout=30, context=ctx) as r:
+    return ctx
+
+
+def download(url, most=20 << 20):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ClauDS"}), timeout=30, context=trusted()) as r:
         d = r.read(most + 1)
     if len(d) > most:
         raise ValueError("the download is too big")
     return d
 
 
+def newest_version():
+    """Only the newest release's number. Cheap enough to ask every minute."""
+    class Stay(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    try:
+        urllib.request.build_opener(Stay, urllib.request.HTTPSHandler(context=trusted())).open(urllib.request.Request(NEWEST, method="HEAD", headers={"User-Agent": "ClauDS"}), timeout=20).close()
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            return e.headers.get("Location", "").rsplit("/", 1)[-1].lstrip("v")
+        raise
+    raise ValueError("GitHub didn't say which release is newest")
+
+
 def latest_release():
     """The newest published release: (version, its files by name)."""
     d = json.loads(download(RELEASES))
     return str(d["tag_name"]).lstrip("v"), {a["name"]: a for a in d["assets"]}
+
+
+def checks_passed(version):
+    """Whether GitHub's own build and tests passed for a release: True, False, or None while they haven't finished."""
+    runs = [c for c in json.loads(download(CHECKS % version))["check_runs"] if c["app"]["slug"] == "github-actions"]
+    if any(c["status"] == "completed" and c["conclusion"] != "success" for c in runs):
+        return False
+    return True if MUST_PASS <= {c["name"] for c in runs} and all(c["status"] == "completed" for c in runs) else None
 
 
 def release_file(assets, name):
@@ -737,7 +766,7 @@ class Bridge:
         with contextlib.suppress(OSError):
             os.unlink(os.path.join(HOME, "pair.html"))  # left by an early version
         self.fileops, self.nid, self.no_update = {}, 0, 0
-        self.update, self.updating, self.offering, self.build, self.checked_app, self.servers = None, False, None, None, False, ()
+        self.update, self.updating, self.offering, self.build, self.checked_app, self.servers, self.held = None, False, None, None, False, (), None
         self.tts_q, self.tts_buf, self.tts_gen = asyncio.Queue(), "", 0
         self.mcp_token, self.mcp_port = secrets.token_hex(16), 0
         self.claude = os.environ.get("CLAUDS_CLAUDE") or shutil.which("claude") or next((p for p in (os.path.expanduser("~/.local/bin/claude"), os.path.expanduser("~/.claude/local/claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude") if os.path.exists(p)), None)
@@ -1610,6 +1639,11 @@ class Bridge:
         v, assets = await run(None, latest_release)
         if version_of(v) > version_of(VERSION):
             if not self.update or self.update["version"] != v:
+                passed = await run(None, checks_passed, v)  # asked again next time, so a rerun that passes counts
+                if not passed:
+                    self.update = None  # whatever was waiting has been replaced
+                    self.held = v  # nobody is told, unless they ask with u
+                    return
                 files = unpack_update(v, await run(None, release_file, assets, "ClauDS-bridge.zip"))
                 why = (await run(None, plan_update, v))[1]
                 self.update = {"version": v, "files": files, "why": why}
@@ -1626,20 +1660,31 @@ class Bridge:
             self.checked_app = True
 
     async def watch_updates(self):
-        failed = False
-        await asyncio.sleep(5)
+        """Notices a new release within about a minute, and a new ClauDS.cia in this folder within seconds, however long the bridge has been running."""
+        failed, look, full, seen = False, time.monotonic() + 5, 0, None
         while True:
-            self.cfg.load()
-            if self.cfg.d["updates"] and not self.updating:
+            await asyncio.sleep(3)
+            now = time.monotonic()
+            if now >= look and not self.updating:
+                look = now + UPDATE_EVERY
+                self.cfg.load()
                 try:
-                    await self.check_updates()
+                    if self.cfg.d["updates"]:
+                        v = await asyncio.get_running_loop().run_in_executor(None, newest_version)
+                        news = version_of(v) > version_of(VERSION) and not (self.update and self.update["version"] == v)
+                        if (news or v == VERSION and not self.checked_app) and (now >= full or news and v != self.held):
+                            full = now + RETRY_EVERY  # the API allows 60 requests an hour, so go easy while checks are still running
+                            await self.check_updates()
                     failed = False
                 except Exception as e:
                     if not failed:  # once is enough when the internet is down
                         log("couldn't check for updates:", e)
                     failed = True
-            asyncio.create_task(self.offer_update())
-            await asyncio.sleep(UPDATE_EVERY)
+            app = os.path.join(HERE, "ClauDS.cia")
+            have = (os.stat(app).st_mtime_ns if os.path.exists(app) else 0, self.update and self.update["version"])
+            if have != seen:
+                seen = have
+                asyncio.create_task(self.offer_update())
 
     async def ask_updates(self):
         """Someone typed u."""
@@ -1651,7 +1696,10 @@ class Bridge:
         except Exception as e:
             return log("couldn't check for updates:", e)
         if not self.update:
-            log("you have the latest version, " + VERSION)
+            if not self.held or version_of(self.held) <= version_of(VERSION):
+                log("you have the latest version, " + VERSION)
+            else:
+                log("nothing to install yet: ClauDS %s hasn't passed its checks on GitHub" % self.held)
         elif not self.update["why"]:
             await self.install_update()
 
