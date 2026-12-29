@@ -178,21 +178,28 @@ static void smdh_text(char *o, size_t cap, const u16 *in, int max) {
     u16 t[129]; memcpy(t, in, max * 2); t[max] = 0; ssize_t n = utf16_to_utf8((u8 *)o, t, cap - 1); o[n > 0 && n < (ssize_t)cap ? n : 0] = 0;
     for (char *c = o; *c; c++) if ((unsigned char)*c < 32) *c = ' '; /* names can have line breaks */
 }
+/* The name and publisher are in the title's icon file. */
+static int title_text(FS_MediaType m, u64 id, char *name, size_t ncap, char *by, size_t bcap) {
+    u32 a[4] = {(u32)id, id >> 32, m, 0}; static const u32 f[5] = {0, 0, 2, 0x6E6F6369, 0}; Handle h; u32 got = 0; static u8 icon[0x36C0]; static u16 t[256];
+    FS_Path ap = {PATH_BINARY, sizeof a, a}, fp = {PATH_BINARY, sizeof f, f};
+    Result r = FSUSER_OpenFileDirectly(&h, ARCHIVE_SAVEDATA_AND_CONTENT, ap, fp, FS_OPEN_READ, 0);
+    if (R_SUCCEEDED(r)) { r = FSFILE_Read(h, &got, 0, icon, sizeof icon); FSFILE_Close(h); } /* all of it from the start: the system checks its hash, and refuses part of it */
+    if (R_FAILED(r) || got != sizeof icon || memcmp(icon, "SMDH", 4)) { snprintf(name, ncap, "(name unreadable, error %08lX, %lu bytes)", (unsigned long)r, (unsigned long)got); return 0; }
+    static const u8 L[] = {1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}; /* English if there is one, then any language */
+    for (unsigned i = 0; i < sizeof L && !name[0]; i++) { memcpy(t, icon + 8 + L[i] * 0x200, 0x200); smdh_text(name, ncap, t, 64); smdh_text(by, bcap, t + 192, 64); }
+    return name[0] != 0;
+}
+int plat_title_name(uint64_t id, char *name, size_t cap) {
+    static const FS_MediaType M[] = {MEDIATYPE_SD, MEDIATYPE_GAME_CARD, MEDIATYPE_NAND}; char by[200];
+    for (int i = 0; i < 3; i++) { name[0] = by[0] = 0; if (title_text(M[i], id, name, cap, by, sizeof by)) return 1; }
+    name[0] = 0; return 0;
+}
 int plat_apps_next(char *line, size_t cap) {
     line[0] = 0; if (app_i >= app_n[0] + app_n[1]) { free(app_ids); app_ids = NULL; amExit(); return 0; }
     int sd = app_i < app_n[0]; FS_MediaType m = sd ? MEDIATYPE_SD : MEDIATYPE_NAND; u64 id = app_ids[app_i++]; u32 hi = id >> 32;
     int dsi = (hi >> 16) == 0x0004 && (hi & 0x8000); if (hi != 0x00040000 && hi != 0x00040010 && !dsi) return 1; /* updates, extra content and system parts aren't apps */
     char name[260] = "", by[200] = "", code[17] = ""; AM_TitleInfo ti = {0}; AM_GetTitleInfo(m, 1, &id, &ti); AM_GetTitleProductCode(m, id, code); code[16] = 0;
-    if (!dsi) { /* the name is in the title's icon file */
-        u32 a[4] = {(u32)id, hi, m, 0}; static const u32 f[5] = {0, 0, 2, 0x6E6F6369, 0}; Handle h; u32 got = 0; static u8 icon[0x36C0]; static u16 t[256];
-        FS_Path ap = {PATH_BINARY, sizeof a, a}, fp = {PATH_BINARY, sizeof f, f};
-        Result r = FSUSER_OpenFileDirectly(&h, ARCHIVE_SAVEDATA_AND_CONTENT, ap, fp, FS_OPEN_READ, 0);
-        if (R_SUCCEEDED(r)) { r = FSFILE_Read(h, &got, 0, icon, sizeof icon); FSFILE_Close(h); } /* all of it from the start: the system checks its hash, and refuses part of it */
-        if (R_SUCCEEDED(r) && got == sizeof icon && !memcmp(icon, "SMDH", 4)) {
-            static const u8 L[] = {1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}; /* English if there is one, then any language */
-            for (unsigned i = 0; i < sizeof L && !name[0]; i++) { memcpy(t, icon + 8 + L[i] * 0x200, 0x200); smdh_text(name, sizeof name, t, 64); smdh_text(by, sizeof by, t + 192, 64); }
-        } else snprintf(name, sizeof name, "(name unreadable, error %08lX, %lu bytes)", (unsigned long)r, (unsigned long)got);
-    }
+    if (!dsi) title_text(m, id, name, sizeof name, by, sizeof by);
     snprintf(line, cap, "%s\t%s\t%016llX\t%s\tv%u\t%s\n", name[0] ? name : "(no name)", by, (unsigned long long)id, code, ti.version, sd ? "SD" : dsi ? "internal, DSi" : "internal, system"); return 1;
 }
 

@@ -60,3 +60,13 @@ The bridge uses the operating system's secure generator. The console uses its ow
 ## Discovery
 
 While no console is connected, the bridge broadcasts `"CDSB" || port(2) || pairing(1) || computer name` to UDP 4748 every two seconds. It's only a hint about where to connect, and proves nothing.
+
+## Mods
+
+Requests to change the SD card go bridge → console as `f` (ID, operation, path, reason, data), answered with `F` (ID, `1` or `0`, message or data). For mods the path is a 16-digit title ID, and the console refuses anything but an ordinary game or app.
+
+1. `mods` carries the full list of files: size, tab, path within the game's folder, newline. The console checks every path, shows the game's name and the list, and asks.
+2. `moddata` carries the files' contents, joined in that order, in pieces. The console collects them in its own folder and refuses anything beyond the list.
+3. When the last byte arrives, the game's old folder moves to the backup folder and the new one takes its place. If the link drops, 30 seconds pass without data, or the person presses B, the collected files are deleted and the game's folder is untouched.
+
+`modoff` moves a game's mods to the backup folder. `modback` swaps the newest backup in. Both ask first. `patching` reports whether Luma's game patching is on.

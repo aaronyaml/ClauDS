@@ -14,6 +14,7 @@ static size_t up_n, up_done; static const void *up_d; int plat_can_update(void) 
 const char *plat_update_start(const void *d, size_t n) { up_d = d; up_n = n; up_done = 0; return NULL; }
 int plat_update_step(size_t *done, const char **err) { usleep(20000); up_done += 32768; if (up_done > up_n) up_done = up_n; *done = up_done; *err = NULL; if (up_done < up_n) return 0; FILE *f = fopen("installed.cia", "wb"); fwrite(up_d, 1, up_n, f); fclose(f); return 1; }
 static int app_i; int plat_apps_start(void) { app_i = 0; return 1; }
+int plat_title_name(uint64_t id, char *n, size_t cap) { if (id != 0x0004000000055D00ull) return 0; snprintf(n, cap, "Snake Quest"); return 1; }
 int plat_apps_next(char *l, size_t cap) { if (app_i++ >= 150) return 0; if (app_i == 90) snprintf(l, cap, "Anemone3DS\tAstronautlevel\t000400000BB52E00\tCTR-P-ANEM\tv2048\tSD\n"); return 1; }
 static char typed[4000]; static int mic_on, tone_ms, spk_until; static uint32_t mic_t; static long played;
 uint32_t plat_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); static time_t s; if (!s) s = t.tv_sec; return (t.tv_sec - s) * 1000 + t.tv_nsec / 1000000 + 1; }

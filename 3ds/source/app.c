@@ -16,8 +16,8 @@ Canvas app_top = {400, 240, top_px, 0, 0, 400, 240}, app_bot = {320, 240, bot_px
 int app_dirty = 1;
 #define T (&app_top)
 #define B (&app_bot)
-#define VERSION "0.5.0"
-#define BUILD "13" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
+#define VERSION "0.6.0"
+#define BUILD "14" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
 #define OWN_TITLE 0x000400000FC1D500ull
 #define ELL "\xe2\x80\xa6"
 
@@ -44,7 +44,7 @@ typedef struct { int kind; char id[48]; char *buf; const char *title, *detail; c
 #define MAXC 8
 static Card cards[MAXC]; static int ncard, card_scroll; static uint32_t card_t;
 /* An SD card job the user has allowed. It runs a little each frame, and the first card stays up to show how far it is. */
-enum { J_NONE, J_SHOW, J_RUN, J_WRITE }; static int job; static size_t job_done; static uint32_t job_t, quit_at;
+enum { J_NONE, J_SHOW, J_RUN, J_WRITE, J_MOD /* waiting for a mod's files to arrive */ }; static int job; static size_t job_done; static uint32_t job_t, quit_at;
 
 static void toast(const char *s) { snprintf(status, sizeof status, "%s", s); status_until = now_ms + 4000; app_dirty = 1; }
 
@@ -220,9 +220,19 @@ static void card_answer(int yes) {
     card_pop();
 }
 static int is_app(const char *path) { size_t l = strlen(path); return l > 5 && !strcasecmp(path + l - 5, ".3dsx"); }
+static void mod_stop(const char *why) { sd_mod_end(); toast(why); card_pop(); }
+static const char *mod_note(void) { int on = sd_mod_enabled(); return on == 1 ? "Luma's game patching is on, so the game will use it next time it starts." : on ? "It couldn't tell if Luma's game patching is on. The user can check: hold SELECT while turning the console on, and tick \"Enable game patching\"." : "Luma's game patching is OFF, so it won't do anything yet. The user must hold SELECT while turning the console on, tick \"Enable game patching\", and press START to save."; }
+static void mod_data(const char *id, const char *title, const char *d, size_t n) {
+    if (job != J_MOD || strcmp(cards[0].path, title)) { file_say(id, 0, "The install was stopped on the console or timed out. Nothing was changed."); return; }
+    const char *e; job_t = now_ms; app_dirty = 1; if (!sd_mod_data(d, n, &job_done, &e)) { file_say(id, 1, ""); return; }
+    file_say(id, !e, e ? e : mod_note()); mod_stop(e ? e : sd_mod_enabled() ? "Mod installed" : "Mod installed, but game patching is off");
+}
 static void job_tick(void) {
     Card *c = cards; const char *e = NULL; int up = !strcmp(c->op, "update"), w = up || !strcmp(c->op, "write");
     if (job == J_SHOW) { job = J_RUN; return; } /* one frame first, so the screen says what's happening */
+    if (job == J_MOD) { if (net_state != NET_READY || now_ms - job_t > 30000) mod_stop("The mod didn't all arrive. Nothing changed"); return; }
+    if (!strcmp(c->op, "mods")) { if ((e = sd_mod_start(c->path, c->data))) { file_say(c->id, 0, e); mod_stop(e); } else { file_say(c->id, 1, ""); job = J_MOD; job_t = now_ms; app_dirty = 1; } return; }
+    if (!strncmp(c->op, "mod", 3)) { int off = !strcmp(c->op, "modoff"); e = off ? sd_mod_off(c->path) : sd_mod_back(c->path); file_say(c->id, !e, e ? e : off ? "Done. The mods are in the backup folder and can be put back." : mod_note()); toast(e ? e : off ? "Mods removed (backup kept)" : "Earlier mods are back"); card_pop(); return; }
     if (job == J_RUN && w) { if (!(e = up ? plat_update_start(c->data, c->dn) : sd_write_start(c->path, c->data, c->dn))) { job = J_WRITE; return; } }
     else if (job == J_WRITE) {
         uint32_t t = plat_ms(); int end; while (!(end = up ? plat_update_step(&job_done, &e) : sd_write_step(32768, &job_done, &e)) && plat_ms() - t < 40) { }
@@ -291,9 +301,29 @@ static void file_request(char *d, size_t n) { /* id, op, path, reason, data... *
         snprintf(c->body, 400, "Version %.20s is ready. This console has " VERSION ".\n\nIt installs over this one, then ClauDS starts again. Your pairing is kept.%s%.100s\n\nSize: %s", c->path, *why ? "\n\n" : "", why, a);
         c->detail = c->body; doc_layout(&c->doc, c->body, DOC_UI, 372); return;
     }
+    if (!strcmp(op, "patching")) { file_say(id, 1, mod_note()); return; }
+    if (!strcmp(op, "moddata")) { mod_data(id, path, data, dn); return; }
+    int in = !strcmp(op, "mods"), off = !strcmp(op, "modoff"); /* path is the title ID */
+    if (in || off || !strcmp(op, "modback")) {
+        int files = 0, code = 0; size_t total = 0; const char *e = in ? sd_mod_check(path, data <= end ? data : "", &files, &total, &code) : sd_is_game(path) && !path[16] ? NULL : "That isn't a game or app that can have mods.";
+        if (e) { file_say(id, 0, e); return; }
+        Card *c = card_new(C_FILE, id, d, n); if (!c) { file_say(id, 0, "Too many requests are already waiting."); return; }
+        char a[24], live[40]; human(a, sizeof a, total); snprintf(live, sizeof live, "/luma/titles/%s", path); int had = sd_exists(live, NULL);
+        snprintf(c->op, sizeof c->op, "%s", op); c->path = c->buf + (path - d); c->data = data <= end ? c->buf + (data - d) : ""; c->dn = total;
+        if (!plat_title_name(strtoull(path, NULL, 16), c->own, sizeof c->own)) snprintf(c->own, sizeof c->own, "Not found on this console");
+        c->title = in ? had ? "Replace a game's mods?" : "Install a mod?" : off ? "Remove a game's mods?" : "Put earlier mods back?";
+        size_t cap = strlen(why) + 6000, l; if (!(c->body = malloc(cap))) { card_pop(); return; }
+        l = snprintf(c->body, cap, "%s\n%s\n\n%s%s%s", c->own, path, *why ? "Claude's reason: " : "", why, *why ? "\n\n" : "");
+        if (in) {
+            l += snprintf(c->body + l, cap - l, "%s%s%d file%s, %s:\n", code ? "This mod runs its own code in the game, so only allow it if you trust where it came from.\n\n" : "", had ? "It replaces every mod this game has now. Those are kept in /3ds/ClauDS/backup.\n\n" : "", files, files == 1 ? "" : "s", a);
+            const char *p = c->data; for (int i = 0; *p && i < 20; i++) { const char *t = strchr(p, '\t') + 1, *q = strchr(t, '\n'); l += snprintf(c->body + l, cap - l, "%.*s\n", (int)(q - t), t); p = q + 1; }
+            if (files > 20) snprintf(c->body + l, cap - l, "and %d more", files - 20);
+        } else snprintf(c->body + l, cap - l, "%s", off ? "Patches, replaced files, cheats and language settings for this game all move to /3ds/ClauDS/backup. The game and its saves aren't touched." : had ? "The newest set in /3ds/ClauDS/backup swaps places with what this game has now. The game and its saves aren't touched." : "The newest set in /3ds/ClauDS/backup goes back in place. The game and its saves aren't touched.");
+        c->detail = c->body; doc_layout(&c->doc, c->body, DOC_UI, 372); return;
+    }
     int w = !strcmp(op, "write"), del = !strcmp(op, "delete"), rd = !strcmp(op, "read");
     if (!w && !del && !rd) { file_say(id, 0, "This version of ClauDS can't do that."); return; }
-    if (rd ? !sd_can_read(path) : !sd_can_write(path)) { file_say(id, 0, rd ? "That file is off limits." : "ClauDS only writes inside /3ds, /Themes and /Splashes on the SD card, and never to its own folder. Internal storage is read-only."); return; }
+    if (rd ? !sd_can_read(path) : !sd_can_write(path)) { file_say(id, 0, rd ? "That file is off limits." : "ClauDS only writes inside /3ds, /Themes, /Splashes and one game's own mod folders on the SD card, and never to its own folder. Internal storage is read-only."); return; }
     Card *c = card_new(C_FILE, id, d, n); if (!c) { file_say(id, 0, "Too many requests are already waiting."); return; }
     long old = 0; int ex = sd_exists(path, &old); char a[24], b[24]; human(a, sizeof a, dn); human(b, sizeof b, old);
     snprintf(c->op, sizeof c->op, "%s", op); c->path = c->buf + (path - d); c->data = c->buf + (data - d); c->dn = dn;
@@ -303,6 +333,7 @@ static void file_request(char *d, size_t n) { /* id, op, path, reason, data... *
     sprintf(c->body, "%s\n\n%s%s%s%s%s", path, *why ? "Claude's reason: " : "", why, *why ? "\n\n" : "",
         rd ? "Claude will be able to see what's in it. Size: " : del ? "A backup is kept in /3ds/ClauDS/backup. Size: " : ex ? "The old version is kept in /3ds/ClauDS/backup. New size: " : "Size: ", rd || del ? b : a);
     if (rd && *path != '/') strcat(c->body, "\n\nThis is the console's own storage. ClauDS can read it but never change it.");
+    if (w && sd_is_mod(path)) strcat(c->body, "\n\nThis changes how one game runs, so only allow it if you trust where it came from.");
     if (app) strcat(c->body, "\n\nApps can do anything on your console, so only allow ones you asked for.");
     c->detail = c->body; doc_layout(&c->doc, c->body, DOC_UI, 372);
 }
@@ -613,15 +644,16 @@ static void draw_talk(void) {
     gfx_text_center(B, &font_ui_b, 0, 180, 320, INK, L[tk]); gfx_text_center(B, &font_ui, 0, 197, 320, DIM, H[tk]); gfx_text_center(B, &font_ui, 0, 219, 320, DIM, "B back to typing");
 }
 static void draw_job(void) {
-    Card *c = cards; int up = !strcmp(c->op, "update"), w = up || !strcmp(c->op, "write"), rd = !strcmp(c->op, "read"), pc = c->dn ? (int)((uint64_t)job_done * 100 / c->dn) : 0; char a[24], b[24], s[80];
-    const char *h = !w ? rd ? "Reading the file" ELL : "Deleting the file" ELL : up ? "Updating ClauDS" ELL : is_app(c->path) ? "Installing the app" ELL : "Saving the file" ELL;
-    top_bar(h, ""); gfx_text_center(T, &font_title, 0, 84, 400, INK, h); const char *n = strrchr(c->path, '/'); n = n ? n + 1 : c->path; int nw = gfx_textw(&font_mono, n, -1); gfx_text_fit(T, &font_mono, nw < 360 ? 200 - nw / 2 : 20, 116, 360, DIM, n);
+    Card *c = cards; int up = !strcmp(c->op, "update"), mod = !strncmp(c->op, "mod", 3), in = !strcmp(c->op, "mods"), w = up || in || !strcmp(c->op, "write"), rd = !strcmp(c->op, "read"), pc = c->dn ? (int)((uint64_t)job_done * 100 / c->dn) : 0; char a[24], b[24], s[80];
+    const char *h = in ? "Installing the mod" ELL : mod ? "Changing the mods" ELL : !w ? rd ? "Reading the file" ELL : "Deleting the file" ELL : up ? "Updating ClauDS" ELL : is_app(c->path) ? "Installing the app" ELL : "Saving the file" ELL;
+    top_bar(h, ""); gfx_text_center(T, &font_title, 0, 84, 400, INK, h); const char *n = strrchr(c->path, '/'); n = mod ? c->own : n ? n + 1 : c->path; int nw = gfx_textw(&font_mono, n, -1); gfx_text_fit(T, &font_mono, nw < 360 ? 200 - nw / 2 : 20, 116, 360, DIM, n);
     if (w) {
         human(a, sizeof a, job_done); human(b, sizeof b, c->dn); snprintf(s, sizeof s, "%s of %s", a, b);
         gfx_rrect(T, 50, 146, 300, 14, 7, SURF); if (pc > 4) gfx_rrect(T, 50, 146, 3 * pc, 14, 7, BLUE); gfx_text_center(T, &font_ui, 0, 168, 400, DIM, s);
         snprintf(s, sizeof s, "%d%%", pc); gfx_text_center(B, &font_title, 0, 76, 320, INK, s);
     }
     gfx_text_center(B, &font_ui_b, 0, 112, 320, INK, up ? "Installing the new version" : w ? "Writing to the SD card" : "Just a moment"); gfx_text_center(B, &font_ui, 0, 136, 320, DIM, "Don't turn off the console or take the card out.");
+    if (job == J_MOD) button(60, 176, 200, 40, "Stop", "B", 0);
 }
 static void draw_card(void) {
     if (job) { draw_job(); return; }
@@ -631,7 +663,7 @@ static void draw_card(void) {
         top_bar(c->title, more); int max = c->doc.h + 12 - 216; if (max < 0) max = 0; if (card_scroll > max) card_scroll = max;
         gfx_clip(T, 0, 23, 400, 217); doc_draw(T, &c->doc, c->detail, 12, 30 - card_scroll, 372); gfx_noclip(T); draw_scrollbar(c->doc.h + 12, 216, 23, card_scroll);
         gfx_text_center(B, &font_ui_b, 0, 22, 320, INK, up ? "A new version of ClauDS" : "Claude needs your OK");
-        char l[200]; snprintf(l, sizeof l, "%s", c->kind == C_PERMIT ? c->detail : c->path); l[strcspn(l, "\n")] = 0; const char *v = l; int lw = gfx_textw(&font_mono, l, -1); /* the command or file, at a glance */
+        char l[200]; snprintf(l, sizeof l, "%s", c->kind == C_PERMIT ? c->detail : !strncmp(c->op, "mod", 3) ? c->own : c->path); l[strcspn(l, "\n")] = 0; const char *v = l; int lw = gfx_textw(&font_mono, l, -1); /* the command or file, at a glance */
         if (*l == '/' && lw > 288) { while (*v && gfx_textw(&font_mono, v, -1) > 280) { v++; while ((*v & 0xc0) == 0x80) v++; } char u[210]; snprintf(u, sizeof u, ELL "%s", v); gfx_text_center(B, &font_mono, 0, 44, 320, DIM, u); } /* a path matters most at its end */
         else gfx_text_fit(B, &font_mono, lw < 288 ? 160 - lw / 2 : 16, 44, 288, DIM, l);
         button(20, 74, 280, 56, up ? "Update" : "Allow", "A", 1); button(20, 140, 280, 56, up ? "Not now" : "Don't allow", "B", 0);
@@ -821,6 +853,7 @@ int app_frame(const Input *in, uint32_t now) {
     if (in->down & K_START && (screen == S_CONNECT || screen == S_LIST) && !ncard) return 0;
     if (ncard && dictating == 1 && cards[0].kind != C_QUESTION) { plat_mic_stop(); free(rec); rec = NULL; dictating = 0; }
     if (apps_buf) apps_tick();
+    if (job == J_MOD && ((in->down & K_B) || pressed_y(in, 60, 176, 200, 40))) mod_stop("Stopped. Nothing changed");
     if (job) job_tick(); else if (ncard) input_card(in); else if (now_ms - card_t > 450 || (in->held && !in->down)) input(in); /* a press meant for a card that just closed must not land on the chat */
     if (screen == S_TALK) talk_tick();
     if (!batt_t || now - batt_t > 15000) { int c, b = plat_battery(&c); if (b != batt || c != batt_ch) app_dirty = 1; batt = b; batt_ch = c; batt_t = now ? now : 1; }

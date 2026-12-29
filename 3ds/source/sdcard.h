@@ -15,3 +15,15 @@ const char *sd_delete(const char *path);
 const char *sd_write_start(const char *path, const void *d, size_t n);
 int  sd_write_step(size_t max, size_t *done, const char **err);
 int  sd_mkdirs(const char *path);     /* creates the folders above path */
+/* Mods for one game, given by its 16-digit title ID. Luma loads them from /luma/titles. */
+int  sd_is_game(const char *id);      /* 1 if it may have mods: never a system title, or ClauDS */
+int  sd_is_mod(const char *path);
+/* Installing one: check the list ("size<tab>path<newline>" for each file), start, then feed the files' contents one after the other.
+   data returns 1 at the end, with *err NULL if the mod is in place. Until then the game's folder isn't touched. end cleans up. */
+const char *sd_mod_check(const char *id, const char *list, int *files, size_t *total, int *code);
+const char *sd_mod_start(const char *id, const char *list);
+int  sd_mod_data(const char *d, size_t n, size_t *done, const char **err);
+void sd_mod_end(void);
+const char *sd_mod_off(const char *id);  /* moves the game's mods to the backup folder */
+const char *sd_mod_back(const char *id); /* swaps in the newest ones from there */
+int  sd_mod_enabled(void);            /* Luma's "Enable game patching": 1 on, 0 off, -1 unknown */

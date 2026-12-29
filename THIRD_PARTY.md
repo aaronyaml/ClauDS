@@ -1,6 +1,6 @@
 # Third-party work
 
-These keep their own licences. ClauDS's noncommercial licence doesn't change them.
+These keep their own licences. ClauDS's own licence doesn't change them.
 
 - **libctru** (zlib licence) and **newlib** (BSD-style licences) are linked into the app.
 - **Source Serif 4**, **Hanken Grotesk** and **JetBrains Mono** (SIL Open Font License 1.1) are baked into the app. Licences are in `tools/fonts/`.

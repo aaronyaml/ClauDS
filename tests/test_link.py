@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks the security-critical parts: the C and Python crypto agree, bad peers are refused, and the SD card guard holds.
 Run with: python tests/test_link.py   (needs gcc)"""
-import asyncio, ctypes, hashlib, os, subprocess, sys, tempfile, time
+import asyncio, ctypes, hashlib, json, os, subprocess, sys, tempfile, time
 R = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 T = tempfile.mkdtemp()
 os.environ["CLAUDS_HOME"] = os.path.join(T, "home")
@@ -51,10 +51,12 @@ for size in (1, 31, 32, 33, 64, 1000, 70001):
 
 # the SD card guard
 c.sd_can_write.argtypes = c.sd_can_read.argtypes = [ctypes.c_char_p]
-for p in ("/3ds/Demo/Demo.3dsx", "/3DS/x.txt", "/Themes/a/b.bin", "/splashes/top.bin"):
+for p in ("/3ds/Demo/Demo.3dsx", "/3DS/x.txt", "/Themes/a/b.bin", "/splashes/top.bin", "/luma/titles/0004000000055D00/code.ips", "/LUMA/Titles/0004000000055d00/ROMFS/a/b.bin", "/luma/titles/0004000000055D00/locale.txt", "/luma/plugins/0004000000055D00/p.3gx"):
     ok(c.sd_can_write(p.encode()), "should allow " + p)
 for p in ("/boot.firm", "/boot.3dsx", "/luma/config.ini", "/LUMA/x", "/Nintendo 3DS/a", "/gm9/x", "/3ds/../boot.firm", "/3ds/./x", "/3ds//x", "/3ds/", "/3ds", "/3ds/ClauDS/config.txt", "/3ds/clauds/ClauDS.3dsx",
-          "/3ds/ClauDS", "/3ds/CLAUDS~1/config.txt", "/3ds/ClauDS./config.txt", "/3ds/ClauDS /config.txt", "3ds/x", "", "/3ds/a:b", "/3ds/a\\..\\..\\boot.firm", "/3ds/x\n", "/3dsx/y", "sdmc:/3ds/x", "/3ds/" + "a" * 300):
+          "/3ds/ClauDS", "/3ds/CLAUDS~1/config.txt", "/3ds/ClauDS./config.txt", "/3ds/ClauDS /config.txt", "3ds/x", "", "/3ds/a:b", "/3ds/a\\..\\..\\boot.firm", "/3ds/x\n", "/3dsx/y", "/luma/titles/0004000000055D00/x.txt", "/luma/titles/0004000000055D00/romfs", "/luma/titles/0004000000055D00/romfs/", "/luma/titles/0004000000055D00/romfs/../../../boot.firm", "/luma/titles/0004000000055D00",
+          "/luma/titles/0004001000021000/code.ips", "/luma/titles/0004013000008002/code.ips", "/luma/titles/0004003000008F02/romfs/a", "/luma/titles/000400000FC1D500/code.ips", "/luma/titles/000400000fc1d500/code.ips", "/luma/titles/0004000000055D0/code.ips",
+          "/luma/titles/0004000000055D000/code.ips", "/luma/titles/00040000GG055D00/code.ips", "/luma/sysmodules/0004013000008002.ips", "/luma/plugins/default.3gx", "/luma/plugins/0004000000055D00/a.txt", "/luma/plugins/0004000000055D00/.3gx", "/luma/plugins/0004000000055D00/a/b.3gx", "/luma/payloads/x.firm", "sdmc:/3ds/x", "/3ds/" + "a" * 300):
     ok(not c.sd_can_write(p.encode()), "should refuse writing " + repr(p[:40]))
 for p in ("/3ds/ClauDS/config.txt", "/3DS/CLAUDS/CONFIG.TXT", "/3ds/ClauDS/./config.txt", "/3ds/CLAUDS~1/CONFIG.TXT", "/3ds//ClauDS/config.txt"):
     ok(not c.sd_can_read(p.encode()), "should refuse reading " + p)
@@ -269,6 +271,100 @@ async def keys():
         d["devices"] = []
 
 asyncio.run(keys())
+
+
+async def mods():
+    """Claude's own tools, through a real bridge, to the real app."""
+    game, card, work = "0004000000055D00", T + "/card", T + "/work"
+    live, kept = "%s/luma/titles/%s" % (card, game), card + "/3ds/ClauDS/backup"
+    key, cfg = os.urandom(32), b.Config()
+    with cfg.change() as d:
+        d["devices"], d["updates"] = [], False
+    cfg.add_device(key, "Test")
+    br, keep, b.log = b.Bridge(cfg), b.log, lambda *a: None
+    srv, tools = await asyncio.start_server(br.client, "127.0.0.1", 0), await asyncio.start_server(br.mcp_client, "127.0.0.1", 0, limit=16 << 20)
+    with open(card + "/3ds/ClauDS/config.txt", "w") as f:
+        f.write("key=%s\nhost=127.0.0.1:%d\n" % (key.hex(), srv.sockets[0].getsockname()[1]))
+    env = {**os.environ, "CLAUDS_SD": card, "CLAUDS_MCP": "%d:%s" % (tools.sockets[0].getsockname()[1], br.mcp_token)}
+
+    def make(folder, files):
+        for p, d in files.items():
+            os.makedirs(os.path.dirname("%s/%s/%s" % (work, folder, p)), exist_ok=True)
+            with open("%s/%s/%s" % (work, folder, p), "wb") as f:
+                f.write(d)
+
+    def tree(root):
+        return {os.path.relpath(os.path.join(d, f), root): open(os.path.join(d, f), "rb").read() for d, _, fs in os.walk(root) for f in fs}
+
+    async def use(press, tool, **a):
+        """Calls one tool while someone at the console presses something."""
+        p = await asyncio.create_subprocess_exec(T + "/app", stdin=-1, stdout=-3, cwd=T, env=env)
+        t = time.time()
+        while not (br.link and br.link.hello) and time.time() - t < 10:
+            p.stdin.write(b"wait 50\n")
+            await asyncio.sleep(.05)
+        m = await asyncio.create_subprocess_exec(sys.executable, os.path.join(R, "bridge", "clauds_bridge.py"), "mcp", stdin=-1, stdout=-1, cwd=work, env=env)
+        out = asyncio.create_task(m.communicate(json.dumps({"id": 1, "method": "tools/call", "params": {"name": tool, "arguments": a}}).encode() + b"\n"))
+        while not br.fileops and not out.done():
+            p.stdin.write(b"wait 50\n")
+            await asyncio.sleep(.05)
+        p.stdin.write(b"wait 700\n" + press)
+        while not out.done() and time.time() - t < 40:
+            p.stdin.write(b"wait 50\n")
+            await asyncio.sleep(.05)
+        r = json.loads((await out)[0])["result"]
+        await p.communicate(b"quit\n")
+        ok(p.returncode == 0, "the app closed normally")
+        while br.link:
+            await asyncio.sleep(.02)
+        return not r["isError"], r["content"][0]["text"]
+
+    first = {"code.ips": b"PATCHfirstEOF", "romfs/a/big.bin": os.urandom(700000), "romfs/empty": b"", **{"romfs/many/%02d" % i: b"%d" % i for i in range(40)}, "romfs/z-empty": b""}
+    second = {"romfs/one.bin": os.urandom(256 << 10)}  # ends exactly where a piece does
+    make("one", {**first, "README.txt": b"hello", ".DS_Store": b""})
+    make("two", second)
+    make("bad", {"readme.txt": b"x"})
+    os.makedirs(card + "/luma", exist_ok=True)
+    with open(card + "/luma/config.ini", "w") as f:
+        f.write("[boot]\nenable_game_patching = 0\n")
+    good, t = await use(b"press B\n", "console_mod_install", folder="one", title_id=game, reason="Test")
+    ok(not good and "said no" in t and not os.path.exists(live), "a refused mod changes nothing")
+    good, t = await use(b"press A\n", "console_mod_install", folder="one", title_id=game.lower(), reason="Test")
+    ok(good and tree(live) == first and "README.txt" in t and "is OFF" in t, "a mod arrives whole, and Claude hears that patching is off: " + t)
+    with open(card + "/luma/config.ini", "w") as f:
+        f.write("[boot]\nenable_game_patching = 1\n")
+    good, t = await use(b"press A\n", "console_mod_install", folder="two", title_id=game, reason="Test")
+    ok(good and tree(live) == second and "is on" in t and [tree(kept + "/" + x) for x in os.listdir(kept) if x.endswith("-mods-" + game)] == [first], "a second mod replaces it, and the first is kept: " + t)
+    good, t = await use(b"press A\n", "console_mod_restore", title_id=game, reason="Test")
+    ok(good and tree(live) == first, "the first comes back")
+    good, t = await use(b"press A\n", "console_mod_restore", title_id=game, reason="Test")
+    ok(good and tree(live) == second, "and restoring again swaps them")
+    good, t = await use(b"press A\n", "console_mod_remove", title_id=game, reason="Test")
+    ok(good and not os.path.exists(live) and len([x for x in os.listdir(kept) if x.endswith("-mods-" + game)]) == 2, "removing keeps a backup")
+    good, t = await use(b"", "console_mods")
+    ok(good and game in t.split("Backups")[1] and game not in t.split("Backups")[0], "the list shows what can be restored: " + t)
+    for title in ("0004001000021000", "000400000FC1D500", "../../../boot.fi"):
+        good, t = await use(b"press A\n", "console_mod_install", folder="two", title_id=title, reason="Test")
+        ok(not good and "can't have mods" in t.replace("isn't a game or app that can have mods", "can't have mods"), "no mods for " + title)
+    good, t = await use(b"", "console_mod_install", folder="bad", title_id=game, reason="Test")
+    ok(not good and "Nothing in that folder" in t, "a folder with nothing to load")
+    real, b.Bridge.fileop = b.Bridge.fileop, None
+
+    async def stop(self, op, path, reason="", data=b""):  # the link drops halfway
+        if op == "moddata" and stop.n:
+            self.link.w.close()
+            return False, b"dropped"
+        stop.n += op == "moddata"
+        return await real(self, op, path, reason, data)
+    stop.n, b.Bridge.fileop = 0, stop
+    good, t = await use(b"press A\n", "console_mod_install", folder="one", title_id=game, reason="Test")
+    b.Bridge.fileop = real
+    ok(stop.n == 1 and not good and not os.path.exists(live) and not os.path.exists(card + "/3ds/ClauDS/mods/new"), "half a mod is never put in place, or left behind")
+    b.log = keep
+    srv.close()
+    tools.close()
+
+asyncio.run(mods())
 
 
 async def deleting():

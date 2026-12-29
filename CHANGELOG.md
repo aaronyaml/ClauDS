@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0
+
+- Mods for your games: Claude can install, remove and restore them over Wi-Fi, once you approve on the console. Old mods are kept, and a dropped connection never leaves half a mod.
+- It can also add cheats, a language setting or a plugin for one game. System titles, Luma's own files and firmware stay off limits.
+- New licence: MIT with the Commons Clause. Use at work and in a business is fine, selling ClauDS isn't. 0.5.0 can be used under these terms too.
+- A new README, with a tour of the app.
+- Coming from 0.1.9 or older? Update by hand once: install the new `ClauDS.cia` over the old one, swap in the new bridge files and restart the bridge.
+
 ## 0.5.0
 
 - Every connection now uses fresh one-time keys, so recorded traffic stays unreadable even if a console's key is stolen later.

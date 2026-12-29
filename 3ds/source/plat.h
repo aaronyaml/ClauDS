@@ -39,6 +39,7 @@ const char *plat_internal(int twl); /* 0: 3DS side, 1: DSi side */
 /* Lists installed titles one at a time, because each takes a moment. next returns 0 at the end, or 1 with a line (empty to skip). */
 int  plat_apps_start(void);
 int  plat_apps_next(char *line, size_t cap);
+int  plat_title_name(uint64_t id, char *name, size_t cap); /* 0 if it isn't on this console or in the card slot */
 /* Installs a new version of this app over itself, a slice at a time like sd_write. The caller has checked it is this app.
    Afterwards the new version starts by itself once app_frame returns 0. */
 int  plat_can_update(void); /* 0 in the Homebrew Launcher version, which isn't an installed title */

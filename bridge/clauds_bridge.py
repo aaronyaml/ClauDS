@@ -20,7 +20,7 @@ Uses whatever login Claude Code already has. Each person should run their own br
 """
 import array, asyncio, calendar, contextlib, base64, hashlib, hmac, io, ipaddress, json, math, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, wave, zipfile
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 HOME = os.path.expanduser(os.environ.get("CLAUDS_HOME", "~/.clauds"))
 MAX_FRAME = 12 << 20
 IMG_W, IMG_H = 384, 210
@@ -588,10 +588,10 @@ SYSTEM = (
     "To show the user a picture, write ![short description](path) on its own line, with a path inside the working directory or an https address. "
 )
 SYSTEM_CODE = (
-    "You can also work on the console itself through the console_* tools: see which apps are installed, list and read its SD card and internal storage, and install, replace or delete files on it. "
+    "You can also work on the console itself through the console_* tools: see which apps are installed, list and read its SD card and internal storage, and install, replace or delete files on it. You can also add, remove and restore mods for one game (console_mod_*). "
     "Before you suggest or install an app, use console_apps to see if the user already has it. Internal storage (nand:/ and twl:/) is read-only. "
     "The console asks the user to approve every one of those except listing. Say in the reason field, in plain words, what the action is for. "
-    "Read console_guide before you write a 3DS app. Only /3ds, /Themes and /Splashes can be written; never try to change firmware, Luma or boot files, or suggest doing so by hand."
+    "Read console_guide before you write a 3DS app or change a mod. Only /3ds, /Themes, /Splashes and one game's own mod folders can be written; never try to change firmware, Luma itself or boot files, or suggest doing so by hand."
 )
 
 
@@ -611,7 +611,7 @@ def note(name, inp):
     if name in ("Task", "Agent"):
         return "Helper: " + g("description")[:80]
     if name.startswith("mcp__console__"):
-        return {"console_list": "Looking at the SD card", "console_apps": "Checking which apps are installed", "console_guide": "Reading the 3DS app guide"}.get(name[14:], "Asking about your SD card")
+        return {"console_list": "Looking at the SD card", "console_apps": "Checking which apps are installed", "console_guide": "Reading the 3DS guide", "console_mods": "Checking which games have mods", "console_mod_install": "Asking to install a mod", "console_mod_remove": "Asking to remove mods", "console_mod_restore": "Asking to put mods back"}.get(name[14:], "Asking about your SD card")
     if name in ("AskUserQuestion", "TodoWrite", "TaskCreate", "TaskUpdate", "ToolSearch"):
         return ""
     return name.split("__")[-1].replace("_", " ")
@@ -1825,7 +1825,7 @@ class Bridge:
             d = json.loads(await r.readline())
             if not hmac.compare_digest(str(d.get("token", "")), self.mcp_token):
                 return
-            if d["op"] not in ("apps", "list", "read", "write", "delete"):  # updates come from the bridge alone
+            if d["op"] not in ("apps", "list", "read", "write", "delete", "mods", "moddata", "modoff", "modback", "patching"):  # updates come from the bridge alone
                 return
             ok, data = await self.fileop(d["op"], d["path"], d.get("reason", ""), base64.b64decode(d.get("data", "")))
             w.write(json.dumps({"ok": ok, "data": base64.b64encode(data).decode()}).encode() + b"\n")
@@ -1881,16 +1881,77 @@ GUIDE = """Writing apps for the user's 3DS/2DS
 - Top screen 400x240, bottom touch screen 320x240. Always let START exit back to the Homebrew Launcher, and keep aptMainLoop() as the main loop condition.
 - For drawing use citro2d; for sound use csnd so no DSP dump is needed. Store data under /3ds/<AppName>/.
 - Install with console_install. The app then appears in the Homebrew Launcher; the user quits ClauDS with START to open it.
-- Never write code that touches NAND, firmware, Luma, boot files, titles or tickets."""
+- Never write code that touches NAND, firmware, Luma, boot files, titles or tickets.
+
+Mods for a game or app the user has (Luma3DS game patching)
+- Get the 16-digit title ID from console_apps. It must start with 00040000: system titles can't have mods. A game card in the slot isn't listed there, so ask the user which game and region it is, and look the ID up. The console shows the game's name before it installs, so a wrong ID is easy to spot.
+- Make a folder in the working directory holding only what Luma loads: code.ips or code.bin (patches), exheader.bin, romfs/ (replacement files, same layout as the game's own romfs), locale.txt, cheats.txt. Unpack downloads and arrange them like that first. Check the mod matches the game's region and version.
+- console_mod_install sends the whole folder with one approval and replaces every mod that game had. To keep some, include them. The old set is backed up. console_mod_remove moves them to the backup, console_mod_restore swaps the newest backup in.
+- To add or change one small file and keep the rest, use console_write with /luma/titles/<title ID>/locale.txt or cheats.txt.
+- locale.txt holds a region and language, such as: JPN JP
+- A plugin made for one game goes in /luma/plugins/<title ID>/<name>.3gx with console_write. It needs a Luma3DS with the plugin loader (13.0 or later), turned on in its Rosalina menu.
+- If a game crashes after a mod, use console_mod_remove. The console itself still starts, because only that game's folder changed.
+- Use mods the user gave you or asked for, from the author's own page where you can. Don't fetch games, or whole files copied from a game the user doesn't own."""
 TOOLS = [
-    ("console_guide", "How to build and install an app for the user's 3DS/2DS. Read before writing one.", {}, []),
+    ("console_guide", "How to build and install an app for the user's 3DS/2DS, and how mods for games work. Read before doing either.", {}, []),
     ("console_apps", "List the apps and games installed on the console: HOME Menu titles, and homebrew in /3ds. Check it before suggesting or installing an app.", {}, []),
     ("console_list", "List a folder on the console's SD card or internal storage.", {"path": "Absolute path on the SD card, such as /3ds, or in internal storage (read-only): nand:/ for the 3DS side, twl:/ for the DSi side"}, ["path"]),
     ("console_read", "Copy a file from the SD card or internal storage into ./from-console/ in the working directory. The user approves it on the console.", {"path": "File on the SD card, or in internal storage as nand:/... or twl:/...", "reason": "Plain-language purpose, shown to the user"}, ["path", "reason"]),
     ("console_install", "Install or update a .3dsx app. The user approves it on the console.", {"file": "Built .3dsx in the working directory", "name": "App name: letters, digits, - and _", "reason": "What the app does, shown to the user"}, ["file", "name", "reason"]),
-    ("console_write", "Put a file on the SD card, inside /3ds, /Themes or /Splashes. An existing file is backed up. The user approves it on the console.", {"file": "File in the working directory", "path": "Where it goes on the SD card", "reason": "Plain-language purpose, shown to the user"}, ["file", "path", "reason"]),
+    ("console_write", "Put a file on the SD card, inside /3ds, /Themes, /Splashes or one game's mod folder. An existing file is backed up. The user approves it on the console.", {"file": "File in the working directory", "path": "Where it goes on the SD card", "reason": "Plain-language purpose, shown to the user"}, ["file", "path", "reason"]),
     ("console_delete", "Delete a file from the SD card. A backup is kept. The user approves it on the console.", {"path": "File on the SD card", "reason": "Plain-language purpose, shown to the user"}, ["path", "reason"]),
+    ("console_mods", "List the games that have mods or plugins, those with a backup to restore, and whether Luma's game patching is on.", {}, []),
+    ("console_mod_install", "Install a mod for one game, replacing any it has (they're backed up). Read console_guide first. The user approves it on the console.", {"folder": "Folder in the working directory that directly holds code.ips, romfs/ and so on", "title_id": "The game's 16-digit title ID, starting 00040000", "reason": "What the mod does and where it came from, shown to the user"}, ["folder", "title_id", "reason"]),
+    ("console_mod_remove", "Remove all of one game's mods. A backup is kept. The user approves it on the console.", {"title_id": "The game's 16-digit title ID", "reason": "Plain-language purpose, shown to the user"}, ["title_id", "reason"]),
+    ("console_mod_restore", "Swap one game's newest backed-up mods back in. The user approves it on the console.", {"title_id": "The game's 16-digit title ID", "reason": "Plain-language purpose, shown to the user"}, ["title_id", "reason"]),
 ]
+MOD_FILES = ("code.ips", "code.ups", "code.bin", "exheader.bin", "locale.txt", "cheats.txt")
+
+
+def mod_files(folder):
+    """What Luma would load from a folder, as [(path in the mod, file, size)], and what it wouldn't."""
+    root, take, skip = os.path.realpath(folder), [], []
+    if not os.path.isdir(root):
+        raise ValueError("There's no such folder.")
+    for d, dirs, names in os.walk(root):
+        dirs.sort()
+        for n in sorted(names):
+            p = os.path.join(d, n)
+            rel = os.path.relpath(p, root).replace(os.sep, "/")
+            if n.startswith("._") or n in (".DS_Store", "Thumbs.db", "desktop.ini"):
+                continue
+            if os.path.commonpath([root, os.path.realpath(p)]) != root:
+                raise ValueError("%s points outside the folder." % rel)
+            (take if rel.lower() in MOD_FILES or rel.lower().startswith("romfs/") else skip).append((rel, p, os.path.getsize(p)))
+    if not take:
+        raise ValueError("Nothing in that folder is something Luma loads. It must directly hold %s or romfs/." % ", ".join(MOD_FILES))
+    return take, [x[0] for x in skip]
+
+
+def mod_chunks(files, size=256 << 10, most=16):
+    """The files' contents one after the other, in pieces small enough that the console's screen keeps moving."""
+    out, n = b"", 0
+    for rel, p, want in files:
+        got = 0
+        with open(p, "rb") as f:
+            while True:
+                d = f.read(min(size - len(out), want - got))
+                got += len(d)
+                out += d
+                if len(out) >= size:
+                    yield out
+                    out, n = b"", 0
+                if not d:
+                    break
+        if got != want:
+            raise ValueError("%s changed while it was being sent." % rel)
+        n += 1
+        if n >= most and out:
+            yield out
+            out, n = b"", 0
+    if out or not sum(x[2] for x in files):  # the console finishes as soon as it has everything
+        yield out
+
 
 
 def mcp_serve(server, tools, call, about=""):
@@ -1986,6 +2047,34 @@ def mcp_main():
             return ok, r.decode("utf-8", "replace")
         if name == "console_delete":
             ok, r = op("delete", a["path"], a["reason"])
+            return ok, r.decode("utf-8", "replace")
+        if name == "console_mods":
+            ok, d = op("apps", "")
+            names = {x[2].upper(): x[0] for x in (l.split("\t") for l in d.decode("utf-8", "replace").splitlines()) if ok and len(x) > 2}
+            out = []
+            for what, path in (("Mods", "/luma/titles"), ("Plugins", "/luma/plugins"), ("Backups that can be restored", "/3ds/ClauDS/backup")):
+                ok, d = op("list", path)
+                ids = [x.split("\t")[0].rstrip("/").upper() for x in d.decode("utf-8", "replace").splitlines()] if ok else []
+                ids = sorted({x[-16:] for x in ids if re.fullmatch(r"([0-9]+-MODS-)?[0-9A-F]{16}", x)})
+                out.append(what + ":\n" + ("\n".join("%s  %s" % (i, names.get(i, "(name unknown)")) for i in ids) or "(none)"))
+            ok, d = op("patching", "")
+            return True, "\n\n".join(out) + "\n\n" + (d.decode("utf-8", "replace") if ok else "Mods need ClauDS 0.6.0 or later on the console. It offers the update when it connects.")
+        if name == "console_mod_install":
+            folder = os.path.realpath(os.path.join(root, a["folder"]))
+            if os.path.commonpath([root, folder]) != root:
+                raise ValueError("The folder must be inside the working directory.")
+            title = a["title_id"].strip().upper()
+            files, skipped = mod_files(folder)
+            ok, r = op("mods", title, a["reason"], "".join("%d\t%s\n" % (n, rel) for rel, p, n in files).encode())
+            if ok:
+                for d in mod_chunks(files):
+                    ok, r = op("moddata", title, "", d)
+                    if not ok:
+                        break
+            t = r.decode("utf-8", "replace")
+            return ok, ("Installed %d files. " % len(files) if ok else "") + t + ("\nLeft out, because Luma doesn't load them: " + ", ".join(skipped[:20]) if ok and skipped else "")
+        if name in ("console_mod_remove", "console_mod_restore"):
+            ok, r = op("modoff" if name == "console_mod_remove" else "modback", a["title_id"].strip().upper(), a["reason"])
             return ok, r.decode("utf-8", "replace")
         raise ValueError("Unknown tool")
 

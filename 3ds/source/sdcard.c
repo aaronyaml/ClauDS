@@ -8,7 +8,8 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
-/* The only places Claude can write. Firmware, Luma, the boot files and installed titles are all outside. */
+#include <sys/statvfs.h>
+/* The only places Claude can write, besides one game's own mod folders (see sd_is_mod). Firmware, Luma itself, the boot files and installed titles are all outside. */
 static const char *const WRITABLE[] = {"/3ds/", "/themes/", "/splashes/", NULL};
 /* The SD card is FAT: case-insensitive, with ~1 short names. Anything ambiguous is refused. */
 static int clean(const char *p) {
@@ -22,6 +23,21 @@ static int clean(const char *p) {
         if (!e) return 1;
         s = e + 1; if (!*s) return 1;
     }
+}
+/* A game or app the user installed or put in the slot. System titles, whose mods could stop the console starting, begin differently. ClauDS itself is left out too. */
+int sd_is_game(const char *id) {
+    int n = 0; while (n < 16 && ((id[n] >= '0' && id[n] <= '9') || ((id[n] | 32) >= 'a' && (id[n] | 32) <= 'f'))) n++;
+    return n == 16 && (!id[16] || id[16] == '/') && !strncmp(id, "00040000", 8) && strncasecmp(id + 8, "0FC1D500", 8);
+}
+/* The files Luma loads for one game, and nothing else in /luma. default.3gx, which would load into every game, isn't one of them. */
+int sd_is_mod(const char *p) {
+    static const char *const F[] = {"code.ips", "code.ups", "code.bin", "exheader.bin", "locale.txt", "cheats.txt", NULL};
+    if (!strncasecmp(p, "/luma/titles/", 13) && sd_is_game(p + 13) && p[29] == '/') {
+        for (int i = 0; F[i]; i++) if (!strcasecmp(p + 30, F[i])) return 1;
+        return !strncasecmp(p + 30, "romfs/", 6) && p[36];
+    }
+    if (strncasecmp(p, "/luma/plugins/", 14) || !sd_is_game(p + 14) || p[30] != '/') return 0;
+    size_t n = strlen(p + 31); return n > 4 && !strchr(p + 31, '/') && !strcasecmp(p + 31 + n - 4, ".3gx");
 }
 static int own(const char *p) { return !strncasecmp(p, "/3ds/clauds", 11) && (!p[11] || p[11] == '/'); }
 /* Internal storage. Returns the path inside it, or NULL for an SD card path. */
@@ -43,7 +59,7 @@ int sd_can_read(const char *p) {
 int sd_can_write(const char *p) {
     if (!clean(p) || own(p) || p[strlen(p) - 1] == '/') return 0;
     for (int i = 0; WRITABLE[i]; i++) if (!strncasecmp(p, WRITABLE[i], strlen(WRITABLE[i])) && p[strlen(WRITABLE[i])]) return 1;
-    return 0;
+    return sd_is_mod(p);
 }
 static char *full(const char *p, char *b, size_t n) { snprintf(b, n, "%s%s", plat_sd, p); return b; }
 static char *full_read(const char *p, char *b, size_t n) { /* the only way to internal storage: used for looking and reading, never for writing */
@@ -111,4 +127,101 @@ const char *sd_delete(const char *p) {
     if (!sd_can_write(p)) return "That path can't be changed";
     int ex = sd_exists(p, NULL); if (!ex) return "No such file"; if (ex == 2) return "Folders can't be deleted, only files";
     return backup(p);
+}
+
+/* ---- a whole mod ----
+   It's put together in ClauDS's own folder and moved into place once every file is there, so a game never sees half a mod.
+   Whatever the game had before moves to the backup folder. */
+#define STAGE "/3ds/ClauDS/mods/new"
+#define BACKUPS "/3ds/ClauDS/backup"
+static struct { char id[17], *list; const char *at; FILE *f; size_t left, total, done; } md;
+static void rm_tree(char *b, size_t cap) { /* only ever used on STAGE */
+    DIR *d = opendir(b); struct dirent *e; size_t l = strlen(b);
+    while (d && (e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || l + strlen(e->d_name) + 2 > cap) continue;
+        struct stat s; sprintf(b + l, "/%s", e->d_name); if (!lstat(b, &s) && S_ISDIR(s.st_mode)) rm_tree(b, cap); else remove(b);
+        b[l] = 0;
+    }
+    if (d) closedir(d);
+    rmdir(b);
+}
+static const char *mod_line(const char *s, char *rel, size_t cap, size_t *size) { /* "size<tab>path<newline>". Returns the next line, or NULL if this one is wrong */
+    const char *e = strchr(s, '\n'), *t = strchr(s, '\t'); if (!e || !t || t > e || t == s || t - s > 9 || (size_t)(e - t) > cap) return NULL;
+    *size = 0; for (; s < t; s++) { if (*s < '0' || *s > '9') return NULL; *size = *size * 10 + *s - '0'; }
+    memcpy(rel, t + 1, e - t - 1); rel[e - t - 1] = 0; return e + 1;
+}
+const char *sd_mod_check(const char *id, const char *list, int *files, size_t *total, int *code) {
+    char rel[210], p[260]; size_t n; *files = *code = 0; *total = 0;
+    if (!sd_is_game(id) || id[16]) return "That isn't a game or app that can have mods";
+    while (*list) {
+        if (!(list = mod_line(list, rel, sizeof rel, &n))) return "The list of files is wrong";
+        snprintf(p, sizeof p, "/luma/titles/%s/%s", id, rel);
+        if (!sd_can_write(p)) { static char m[300]; snprintf(m, sizeof m, "This can't be part of a mod: %s", rel); return m; }
+        if (++*files > 5000 || (*total += n) > 1u << 30) return "That mod is too big";
+        if (strncasecmp(rel, "romfs/", 6) && strcasecmp(rel, "locale.txt") && strcasecmp(rel, "cheats.txt")) *code = 1;
+    }
+    return *files ? NULL : "There's nothing in that mod";
+}
+void sd_mod_end(void) {
+    if (md.f) fclose(md.f);
+    if (md.list) { char b[700]; free(md.list); full(STAGE, b, sizeof b); rm_tree(b, sizeof b); }
+    memset(&md, 0, sizeof md);
+}
+const char *sd_mod_start(const char *id, const char *list) {
+    int files, code; size_t total; const char *e = sd_mod_check(id, list, &files, &total, &code); if (e) return e;
+    sd_mod_end(); char b[700]; full(STAGE, b, sizeof b); rm_tree(b, sizeof b); /* left over from a crash */
+    sd_mkdirs(STAGE "/x"); struct statvfs v; full("/", b, sizeof b);
+    if (!statvfs(b, &v) && v.f_bsize && (uint64_t)v.f_bavail * v.f_bsize < (uint64_t)total + files * (uint64_t)v.f_bsize) return "There isn't enough space on the SD card";
+    if (!(md.list = strdup(list))) return "Not enough memory";
+    md.at = md.list; md.total = total; snprintf(md.id, sizeof md.id, "%s", id); return NULL;
+}
+static int kept(const char *name, const char *id, long long *t) { /* is this backup the mods of that game? */
+    char tail[32]; char *e; *t = strtoll(name, &e, 10); snprintf(tail, sizeof tail, "-mods-%s", id); return e != name && !strcasecmp(e, tail);
+}
+static long long newest(const char *id, char *name, size_t cap) {
+    char b[320]; DIR *d = opendir(full(BACKUPS, b, sizeof b)); struct dirent *e; long long best = 0, t;
+    while (d && (e = readdir(d))) if (kept(e->d_name, id, &t) && t > best) { best = t; if (name) snprintf(name, cap, "%s", e->d_name); }
+    if (d) closedir(d);
+    return best;
+}
+/* Puts the folder at `from` in place as the game's mods, or nothing if it's NULL. */
+static const char *mod_swap(const char *id, const char *from) {
+    char live[320], old[320], in[320], p[80]; snprintf(p, sizeof p, "/luma/titles/%s", id); full(p, live, sizeof live); int had = sd_exists(p, NULL);
+    sd_mkdirs("/luma/titles/x"); sd_mkdirs(BACKUPS "/x");
+    long long t = time(NULL), last = newest(id, NULL, 0); if (t <= last) t = last + 1; /* the console's clock can be set back */
+    snprintf(p, sizeof p, BACKUPS "/%lld-mods-%s", t, id); full(p, old, sizeof old);
+    if (had && rename(live, old)) return "Couldn't back up the mods it has now, so nothing was changed";
+    if (from && rename(full(from, in, sizeof in), live)) return had && rename(old, live) ? "Couldn't put the mods in place. The old ones are in /3ds/ClauDS/backup" : "Couldn't put the mods in place, so nothing was changed";
+    return NULL;
+}
+int sd_mod_data(const char *d, size_t n, size_t *done, const char **err) {
+    *err = NULL; if (!md.list) { *err = "No mod is being installed"; return 1; }
+    for (;;) {
+        if (!md.f) {
+            if (!*md.at) { if (n) { *err = "More arrived than was agreed"; return 1; } break; }
+            char rel[210], p[260], b[320]; md.at = mod_line(md.at, rel, sizeof rel, &md.left); /* checked by sd_mod_start */
+            snprintf(p, sizeof p, STAGE "/%s", rel); sd_mkdirs(p);
+            if (!(md.f = fopen(full(p, b, sizeof b), "wb"))) { *err = "Couldn't write to the SD card"; return 1; }
+        }
+        size_t k = md.left < n ? md.left : n; if (k && fwrite(d, 1, k, md.f) != k) { *err = "The SD card is full or not writable"; return 1; }
+        d += k; n -= k; md.left -= k; *done = md.done += k;
+        if (md.left) return 0;
+        int bad = fclose(md.f); md.f = NULL; if (bad) { *err = "The SD card is full or not writable"; return 1; }
+        if (!n && md.done < md.total) return 0; /* empty files at the end have nothing to wait for */
+    }
+    *err = mod_swap(md.id, STAGE); return 1;
+}
+const char *sd_mod_off(const char *id) {
+    char p[80]; if (!sd_is_game(id) || id[16]) return "That isn't a game or app that can have mods";
+    snprintf(p, sizeof p, "/luma/titles/%s", id); return sd_exists(p, NULL) == 2 ? mod_swap(id, NULL) : "That game has no mods";
+}
+const char *sd_mod_back(const char *id) {
+    char p[120], name[64] = ""; if (!sd_is_game(id) || id[16]) return "That isn't a game or app that can have mods";
+    if (!newest(id, name, sizeof name)) return "There are no earlier mods for that game";
+    snprintf(p, sizeof p, BACKUPS "/%s", name); return mod_swap(id, p);
+}
+int sd_mod_enabled(void) {
+    size_t n; char *s = sd_read("/luma/config.ini", &n, 64 << 10), *p; int on = -1; if (!s) return -1;
+    s[n] = 0; if ((p = strstr(s, "enable_game_patching")) && (p = strchr(p, '='))) { while (*++p == ' ') { } on = *p == '1'; }
+    free(s); return on;
 }

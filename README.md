@@ -1,147 +1,193 @@
-<p align="center"><img src="docs/img/social.png" alt="ClauDS: an unofficial Claude Code client for the 3DS, showing the session list and a chat"></p>
+<p align="center"><img src="docs/img/social.png" alt="ClauDS: Claude Code, on your 3DS. An open handheld shows a chat on the top screen and big buttons on the bottom one."></p>
 
-<p align="center"><b>ClauDS</b> is pronounced <b>"Claudius"</b> (CLAW-dee-us)</p>
+<p align="center">
+<a href="https://github.com/aaronyaml/ClauDS/releases/latest"><img src="https://img.shields.io/github/v/release/aaronyaml/ClauDS?label=download&color=18b2b8&style=for-the-badge" alt="Download the latest release"></a>
+<img src="https://img.shields.io/badge/tested_on-a_real_2DS_XL-ff7a60?style=for-the-badge" alt="Tested on a real 2DS XL">
+<img src="https://img.shields.io/badge/price-free,_forever-b0a0f0?style=for-the-badge" alt="Free, forever">
+</p>
 
-<p align="center"><a href="https://github.com/aaronyaml/ClauDS/releases/latest"><b>Download</b></a> · <a href="#set-up">Set up</a> · <a href="#controls">Controls</a> · <a href="#security">Security</a> · <a href="#if-something-goes-wrong">Help</a></p>
+**Your old 3DS can write code now.** ClauDS puts [Claude Code](https://code.claude.com) on a Nintendo 3DS or 2DS. Read on the top screen, poke things on the bottom one, or hold it up and talk.
 
-Chat, talk out loud, take photos, and run real coding sessions from a handheld. The top screen is for reading and the bottom one is for doing.
+Your computer does the heavy lifting. The console is the comfy bit you hold.
 
-**Unofficial.** Not made, endorsed or supported by Anthropic or Nintendo. It uses your own Claude plan through Claude Code, so you don't need an API key.
+*(Say it "Claudius": CLAW-dee-us.)*
 
-**Tested on a real New 2DS XL.** Every update is tried on one. Other 3DS and 2DS models should work but haven't been tested, so please [report any problems](https://github.com/aaronyaml/ClauDS/issues).
+<p align="center"><img src="docs/img/demo.gif" width="570" alt="A tour of the app: picking a session, reading a chat, approving a command, installing a game mod, and talk mode"></p>
 
-How it fits together:
+## What can it do?
+
+- 🎮 **Run real coding sessions.** Start one, or pick up what you were doing on your computer and watch it update live.
+- 🗣️ **Talk.** Say something, pause, hear the answer.
+- 📸 **See.** Point the camera at a thing and ask about it.
+- ✨ **Start from nothing.** Name a new project and Claude gets going in a fresh folder.
+- 🕹️ **Mod your games.** Give Claude a mod and it goes on the SD card, wirelessly. Changed your mind? Taking it off, or putting it back, is one request.
+- 🧰 **Make apps for the console, on the console.** Describe a homebrew app and play it a few minutes later.
+- 😴 **Close the lid.** Claude keeps working and your answer is there when you're back.
+
+Whenever Claude needs a decision, you get big friendly buttons. **A** for yes, **B** for no.
+
+## Get started
+
+**You'll need**
+
+- a 3DS or 2DS family console with [custom firmware](https://3ds.hacks.guide) and the Homebrew Launcher (the original DS and DSi won't work)
+- a Mac or Linux computer with Python 3.9 or newer
+- [Claude Code](https://code.claude.com) on that computer, signed in to your own Claude plan. No API key needed.
+
+**1. Put the app on your console.** Grab `ClauDS.cia` from the [latest release](https://github.com/aaronyaml/ClauDS/releases/latest), copy it to `/cias/` on the SD card, and install it with FBI. ClauDS shows up on the HOME Menu.
+
+**2. Start the bridge on your computer.** That's the little program that connects the two. [Download this repository](https://github.com/aaronyaml/ClauDS/archive/refs/heads/main.zip), unzip it, and run:
 
 ```
-3DS or 2DS  <-- encrypted link -->  bridge on your computer  -->  Claude Code  -->  your project
+bash bridge/start-mac.command        # Mac: sets itself up the first time
+python3 bridge/clauds_bridge.py      # Linux
 ```
 
-## What it does
+**3. Say hello.** The bridge shows a QR code. Open ClauDS, press **A**, point the camera at it. Done! 🎉
 
-<p align="center"><img src="docs/img/screens.png" alt="The session list, a chat, a permission request, a question with buttons, and talk mode"></p>
+<details>
+<summary><b>No camera, no HOME Menu version, or on Linux?</b></summary>
 
-- **Sessions:** Claude Code in your own project folders, found automatically. Start sessions, or pick up ones already on your computer and watch them update live.
-- **New projects:** name one on the console. Your computer makes an empty folder in `ClauDS Projects` in your home folder, and Claude starts there. Set `CLAUDS_PROJECTS` to use another place.
-- **Talk mode:** speak, pause, and hear the answer. Then it listens again.
-- **Permissions on the console:** see exactly what will run or change, then A to allow or B to refuse.
-- **Questions:** Claude's choices become buttons. You can also type or speak your own answer.
-- **Photos and pictures:** send what the camera sees, and see images Claude shows you.
-- **Close the lid:** Claude carries on. The answer is waiting when you're back.
-- **Apps for the console:** Claude can write a homebrew app and install it on the SD card, once you approve it on the console.
+- **Broken camera:** put both on the same Wi-Fi and choose **Compare a code**. Check that both show the same six digits, then say yes on each.
+- **Homebrew Launcher instead of the HOME Menu:** copy `ClauDS.3dsx` to `/3ds/ClauDS/`. This version can't update itself.
+- **Linux:** run `pip install pillow faster-whisper` first if you want pictures and voice input, and `python3 bridge/clauds_bridge.py setup` to choose what to share.
+- **Another console:** type `p` in the bridge window to pair it.
 
-## You need
+</details>
 
-- A 3DS or 2DS family console with custom firmware and the Homebrew Launcher. (Not the original DS or DSi.)
-- A Mac, Linux computer or server with Python 3.9 or newer and [Claude Code](https://code.claude.com), signed in to your own Claude plan.
+<details>
+<summary><b>Choosing which projects show up</b></summary>
 
-## Set up
+The first time it starts, the bridge asks whether to show everything you've used Claude Code for on this computer. Rather pick? Say no, then share folders one at a time:
 
-Get `ClauDS.cia` from the [latest release](https://github.com/aaronyaml/ClauDS/releases/latest), and this repository with **Code > Download ZIP** or `git clone https://github.com/aaronyaml/ClauDS`.
+```
+python3 bridge/clauds_bridge.py add ~/code/my-project
+```
 
-1. **App:** copy `ClauDS.cia` to `/cias/` on the SD card, open FBI on the console, then go to SD > cias > ClauDS.cia > *Install and delete CIA*. ClauDS appears on the HOME Menu. (Prefer the Homebrew Launcher? Copy `ClauDS.3dsx` to `/3ds/ClauDS/` instead.)
-2. **Bridge:** on a Mac, run `bash bridge/start-mac.command` in Terminal. It sets itself up the first time. Elsewhere, run `python3 bridge/clauds_bridge.py`, and `pip install pillow faster-whisper` first if you want pictures and voice input.
-3. **Pair:** the bridge shows a QR code. Open ClauDS, press A, and point the camera at it. That's all.
+New projects made on the console go in `ClauDS Projects` in your home folder. Set `CLAUDS_PROJECTS` to put them somewhere else.
 
-No working camera? Put both on the same Wi-Fi and choose **Compare a code**: check that both show the same six digits and say yes on each. To pair another console later, type `p` in the bridge window.
+</details>
 
-**Updates:** while it runs, the bridge checks this repository's releases every minute. When there's a new version, and GitHub's build and tests passed for it, it asks in its window and on your console:
+<details>
+<summary><b>Bringing in chats from claude.ai</b></summary>
 
-- **Update on the console:** the app installs over Wi-Fi, then the bridge updates and restarts itself.
-- **Type `y` in the bridge window:** the bridge updates and restarts, then your console offers its own update.
+- **A few recent ones:** say yes to the desktop app connector when the bridge first starts, then quit and reopen Claude's desktop app. In any chat there, say **"Send my recent chats to ClauDS"**. Claude can often see only parts of older chats, and those are marked. Turn it off with `python3 bridge/clauds_bridge.py desktop off`.
+- **Everything, word for word:** on claude.ai, open **Settings > Privacy > Export data** and save the download to your Downloads folder. Type `i` in the bridge window to bring it in. An export can be several files, so save them all. If you only get a small `manifest.json`, open the links inside it one at a time in the browser where you're signed in, within 24 hours. Later exports come in by themselves.
+- **One chat, live:** in the desktop app, right-click it and choose **Move to Claude Code**, if you have that option yet. It becomes a session that ClauDS follows.
 
-It waits for Claude to finish before it restarts. Type `u` to check right away. In a git clone it only moves forward to the release, and leaves the folder alone if you have changes or commits of your own. The previous bridge files are kept in `~/.clauds/previous-bridge` (not for git clones). To stop checking, run `python3 bridge/clauds_bridge.py updates off`. The console part needs the HOME Menu version, 0.1.8 or later.
+</details>
 
-**Code projects and sessions:** the first time it starts, the bridge asks whether to show everything you've used Claude Code for on this computer. If you'd rather pick, say no and share folders one at a time with `python3 bridge/clauds_bridge.py add ~/code/my-project`.
+<details>
+<summary><b>Playing away from home</b></summary>
 
-**claude.ai chats:** when the bridge first starts, say yes to the desktop app connector, then quit and reopen Claude's desktop app. In any chat there, say **"Send my recent chats to ClauDS"**. Claude finds them and adds them to the list on your console while the bridge runs. Run it again whenever you want newer ones. Claude can often see only parts of older chats, and those are marked. Turn it off with `python3 bridge/clauds_bridge.py desktop off`.
+Pair at home first. After that it works from any Wi-Fi, as long as your computer is on and reachable from the internet. [docs/ANYWHERE.md](docs/ANYWHERE.md) shows how.
 
-**Everything, word for word (optional):** use a data export instead. On claude.ai, open **Settings > Privacy > Export data**. Save the download from the email to your Downloads folder. The bridge finds it: type `i` and press Enter in its window to bring it in. An export can come as several files, so save them all. If you only get a small `manifest.json`, open the links inside it one at a time in the browser where you're signed in to claude.ai. Links may work only once and expire after 24 hours. After that, later exports come in by themselves within a minute of landing in Downloads, with no copies.
+</details>
 
-**Carrying on one claude.ai chat live:** in the Claude desktop app, right-click the chat and choose **Move to Claude Code**, if your account has that option yet. It becomes a Code session on your computer, which ClauDS shows and follows live.
+## Which button does what?
 
-The Mac script asks these for you. Elsewhere, run `python3 bridge/clauds_bridge.py setup`. For everything else, use `--help`.
-
-Away from home, or with your computer off? See [docs/ANYWHERE.md](docs/ANYWHERE.md).
-
-To update by hand (needed once from 0.1.9 or older), install the new `ClauDS.cia` over the old one, get the new repository files and restart the bridge. Your pairing is kept.
-
-## Controls
-
-| | Chat | Permission | Question | Talk |
+| | Main list | In a chat | When Claude asks | Talk mode |
 |---|---|---|---|---|
-| **A** | Write, or send | **Allow** | Choose | Start or finish talking |
-| **B** | Back | **Refuse** | Skip | Back to typing |
-| **X** | Cycle mode | Next page | Next answer | |
-| **Y** (hold) | Dictate | | Speak an answer | |
-| **L** | Talk mode | | | |
-| **R** | Photo, or stop Claude | | | |
-| **SELECT** | Settings | | | |
-| **D-pad, Circle Pad** | Scroll | Scroll | Move | Scroll |
-| **D-pad left** | Open or fold tool steps | | | |
+| **A** | Open | Write, or send | **Yes** | Start or finish talking |
+| **B** | | Back | **No**, or skip | Back to typing |
+| **X** | | Change mode | Next page or answer | |
+| **Y** | Delete | Hold to dictate | Hold to say your answer | |
+| **L** | | Talk mode | | |
+| **R** | | Photo, or stop Claude | | |
+| **SELECT** | **Pairing** | **Settings** | | |
+| **START** | Quit | | | |
+| **D-pad** | Move | Scroll. Left shows each step Claude took | Scroll or move | Scroll |
 
-The main list has your Claude Code sessions, plus any chats sent from claude.ai. New sessions always run in a project folder. Y deletes the selected one (it asks first), SELECT opens pairing, and START quits. Deleting a session also removes it from Claude Code on your computer, but never touches your project's files, and a copy of the conversation is kept in `~/.clauds/deleted`. Move it back to the same folder in `~/.claude/projects` to restore it. Other chats are deleted for good.
+Deleting a session never touches your project's files, and a copy of the conversation stays in `~/.clauds/deleted` on your computer. Chats from claude.ai are deleted from ClauDS for good, but stay on claude.ai.
 
-Commands and file reads are summed up in one line, like "Read a file, ran 5 commands". D-pad left opens them. They start folded each time you open the app. The console's battery is shown at the top right.
+## Mods
 
-## Security
+Ask for something like *"install the mod in this folder for my copy of Snake Quest"*. Your console shows the game's name and what's in the mod, and waits for your **A**.
 
-**How the encryption works**
+- The game's old mods are kept, so *"put it back how it was"* works.
+- If the Wi-Fi drops halfway, nothing changes. You never get half a mod.
+- ClauDS only touches that one game's mod folder. The game, your saves and the system stay as they are.
 
-- **When you pair,** the console and your computer agree on a random 256-bit key. A QR code carries it by light, and a six-digit code lets both work it out without sending it.
-- **For every connection,** both make a new X25519 key pair, mix it with the pairing key, and throw it away afterwards. Someone who records your traffic can't read it later, even if they get the pairing key.
-- **After pairing and every update,** the pairing key is replaced on both sides at once. Both work out the new one from that connection's one-time keys, so it's never sent. The old one is deleted once the console has connected with the new one, so a dropped connection can't lock you out.
-- **The random numbers** come from the secure generators built into your computer and console. The console also mixes in camera noise and the timing of your button presses. Knowing the code doesn't help anyone guess them.
+Mods need [Luma3DS](https://github.com/LumaTeam/Luma3DS) with **Enable game patching** ticked: hold SELECT while you turn the console on. ClauDS tells you if it's off. Code mods and plugins run inside the game, so stick to ones from people you trust.
 
-**What else to know**
+## Updates
 
-- The pairing QR code works once and expires after three minutes. Anyone who scans it before you do gets in, so don't show it on a stream. The six-digit method uses X25519. Each console has its own key, and you can revoke it.
-- Everything between the console and your computer is encrypted end to end and authenticated, with fresh random keys for every connection. The pairing key is replaced after pairing and after every update, without ever being sent. Details are in [docs/PROTOCOL.md](docs/PROTOCOL.md). It hasn't had an independent audit.
-- New sessions always start in **Ask first**. There is no "skip all permissions" mode. Rules already in your Claude Code settings still apply, so anything you've pre-approved there won't ask.
-- Updates come from this repository's GitHub releases over HTTPS, are checked against GitHub's checksum, and install only after you agree. They aren't signed separately, so they're as trustworthy as this repository. The console refuses to install anything that isn't ClauDS. Checking sends GitHub nothing about you beyond what any download does, such as your IP address.
-- SD card changes are confirmed by the console itself, in every mode. Writes are limited to `/3ds`, `/Themes` and `/Splashes`, and replaced or deleted files are kept in `/3ds/ClauDS/backup`. Firmware, Luma and boot files can't be changed. Internal storage can be read, never written: each file read asks first, and the files that identify your console or accounts are off limits. Listing folders and installed apps doesn't ask.
-- **If your key may have been seen**, press SELECT in the main list and choose **Change the key**. The old one stops working in about a second. If someone may already be using it, or you're moving to another computer, choose **Unpair** and scan a new code.
-- The key is in `/3ds/ClauDS/config.txt` on the SD card and `~/.clauds/config.json` on your computer. Don't share either file.
-- Losing the console or its SD card means losing its key. On your computer, run `devices`, then `forget <number>`.
+When a new version is out and has passed its tests, ClauDS asks on your console and in the bridge window. Say yes on either. It installs over Wi-Fi, waits for Claude to finish, and keeps your pairing.
+
+<details>
+<summary><b>More about updating</b></summary>
+
+- Say yes on the console to update both. Type `y` in the bridge window to update the bridge, and the console then offers its own.
+- Type `u` to check right now. Turn checking off with `python3 bridge/clauds_bridge.py updates off`.
+- In a git clone it only moves forward to the release, and leaves the folder alone if you have changes of your own.
+- Your last bridge files are kept in `~/.clauds/previous-bridge` (not for git clones).
+- To do it by hand, install the new `ClauDS.cia` over the old one, swap in the new bridge files and restart the bridge.
+
+</details>
+
+## Is it safe?
+
+Here's the honest version.
+
+**Your console and computer talk in private.** Everything between them is encrypted, with new throwaway keys for every connection. Claude Code on your computer reads your messages as plain text and sends them to Anthropic, the same as when you use it there.
+
+**The key keeps changing.** Pairing makes a random 256-bit key, and it's replaced after pairing and after every update. Both sides work out the new one without ever sending it. Think someone saw yours? Press SELECT in the main list to open **Pairing**, then choose **Change the key**. If someone may already be using it, or you have a new computer, choose **Unpair** and scan a new code.
+
+**Your console has the last word.** Nothing is written to, installed on or deleted from the SD card until you press A, and changed or deleted files are backed up in `/3ds/ClauDS/backup`. Firmware, system titles, Luma's own files and boot files are off limits. Internal storage can be read if you say yes, never written.
+
+<details>
+<summary><b>The small print</b></summary>
+
+- Nobody independent has audited the encryption. How it works is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+- The pairing QR code works once and expires after three minutes. Whoever scans it first gets in, so don't show it on a stream.
+- The key is in `/3ds/ClauDS/config.txt` on the SD card and `~/.clauds/config.json` on your computer. Don't share either file. Lost your console? Run `python3 bridge/clauds_bridge.py devices`, then `forget <number>`.
+- Random numbers come from the secure generators built into your computer and console, with camera noise and button timing mixed in.
+- New sessions start in **Ask first**, and there's no "skip all permissions" mode. Anything you've already allowed in Claude Code's own settings stays allowed.
+- Claude can list folders and installed apps without asking. Files that identify your console or accounts are never readable.
+- Updates come from this repository's releases, are checked against GitHub's checksum and aren't signed separately. The console refuses to update to anything that isn't ClauDS.
 - Everyone runs their own bridge with their own Claude sign-in. Don't host one for other people.
 
-Found a security problem? Please follow [SECURITY.md](SECURITY.md) instead of opening an issue.
+</details>
 
-## If something goes wrong
+Found a hole? Please tell us [privately](SECURITY.md) instead of opening an issue.
 
-- **The QR code won't scan:** make the Terminal window bigger and hold the console about 30 cm away. X switches the zoom. Or compare a six-digit code instead.
-- **It can't connect:** pairing needs both on the same Wi-Fi, and guest networks often keep devices apart. Your computer's firewall has to let Python accept connections. The connect screen shows a short code when it fails, so include that in a report.
-- **No voice input or pictures:** those need `faster-whisper` and `pillow`. The Mac script tries to install both, and says so if it can't.
-- **Claude never answers:** run `claude` on the computer and check that you're signed in.
+## Something's not working
 
-## Limits
+- **The QR code won't scan.** Make the bridge window bigger and hold the console about 30 cm away. X changes the zoom.
+- **It can't connect.** Pairing needs both on the same Wi-Fi, and guest networks often keep devices apart. Your computer's firewall has to let Python accept connections.
+- **No voice or pictures.** Those need `faster-whisper` and `pillow`. The Mac script tries to install both and says so if it can't.
+- **Claude never answers.** Run `claude` on your computer and check you're signed in.
+- **A game crashes with a mod.** Ask Claude to remove it. The console itself is fine.
 
-- claude.ai chats and projects are a snapshot, not live, because Anthropic offers no way for other apps to read them, and using your claude.ai login to get round that would break its terms. Personal exports leave out the files you've put in a project, so only its instructions come over.
-- Cloud sessions in the Claude app aren't shown, for the same reason.
-- Session syncing reads Claude Code's own transcript files, whose format can change between versions.
+Still stuck? [Open an issue](https://github.com/aaronyaml/ClauDS/issues), with the short code from the connect screen if there is one. Every update is tried on a real New 2DS XL. Other models should work, and we'd love to hear if yours does.
 
-## Build it
+**Can't do:** claude.ai chats are copies, not live, and Claude's cloud sessions don't show up, because Anthropic doesn't offer other apps a way to read them. Session syncing reads Claude Code's own files, so a big Claude Code update could break it for a while.
 
-With [devkitPro](https://devkitpro.org/wiki/Getting_Started) and `3ds-dev` installed: `make -C 3ds`. GitHub Actions builds it on every push. For the HOME Menu version, also install [makerom](https://github.com/3DSGuy/Project_CTR) and [bannertool](https://github.com/carstene1ns/3ds-bannertool), then `make -C 3ds cia`. Tests: `python tests/test_link.py`.
+## Build it, break it, improve it
 
-| Folder | What's in it |
+```
+make -C 3ds                    # the app (needs devkitPro with 3ds-dev)
+make -C 3ds cia                # the HOME Menu version (needs makerom and bannertool too)
+python3 tests/test_link.py     # the tests (needs gcc)
+```
+
+| Folder | What's inside |
 |---|---|
 | `3ds/` | The console app, in C |
-| `bridge/` | The program that runs on your computer |
-| `host/` | Runs the same app on a desktop from a script, for testing |
-| `tests/` | Checks the link, pairing and SD card rules |
-| `tools/` | Turns fonts, icons and the logo into C data |
-| `docs/` | The link protocol, and using it away from home |
+| `bridge/` | The program on your computer, in plain Python |
+| `host/` | Runs the same app on a desktop, for testing |
+| `tests/` | Checks the link, keys, mods and SD card rules |
+| `tools/` | Turns fonts, icons and the logo into C |
+| `docs/` | How the link works, and playing away from home |
 
-`3ds/source/plat.h` is everything the app needs from the machine, and `host/plat_host.c` runs the same app on a desktop from a script.
+Ideas and fixes welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md). What's new is in [CHANGELOG.md](CHANGELOG.md).
 
-Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+## Free. Not for sale.
 
-## Licence
+Use ClauDS for anything, at home or at work, including in a business. Read it, change it, share it, build on it. **Just don't sell it**, or sell something that's mostly ClauDS underneath. We won't either.
 
-**Free for everyone, and never for sale.** You can use ClauDS, read the code, change it and share it, for any noncommercial purpose. Nobody may make money from it, or from anything built on it, and its author won't either.
+The legal version is the [MIT licence with the Commons Clause](LICENSE). Because selling isn't allowed, it isn't "open source" by the strict definition, but all the code is here. Version 0.5.0 can be used under these terms too, and versions up to 0.4.0 keep the plain MIT licence they came with. Parts made by other people keep [their own licences](THIRD_PARTY.md).
 
-The terms are the [PolyForm Noncommercial License 1.0.0](LICENSE). If you share ClauDS or something built on it, pass on that licence and its notice. Because commercial use isn't allowed, this isn't "open source" in the strict sense of the term, though all the code is open to read. Versions up to 0.4.0 were released under the MIT licence, and those copies keep it.
+---
 
-Parts made by others keep their own licences, credited in [THIRD_PARTY.md](THIRD_PARTY.md).
-
-Claude is a trademark of Anthropic. Nintendo 3DS and Nintendo 2DS are trademarks of Nintendo. For a terminal-style take on the same idea, see [ds-claude-terminal](https://github.com/logancarrillo/ds-claude-terminal).
+<p align="center"><sub>Unofficial fan project. Not made, endorsed or supported by Anthropic or Nintendo. Claude is a trademark of Anthropic. Nintendo 3DS and 2DS are trademarks of Nintendo.<br>Like terminals? Try <a href="https://github.com/logancarrillo/ds-claude-terminal">ds-claude-terminal</a>, a different take on the same idea.</sub></p>
