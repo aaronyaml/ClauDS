@@ -21,6 +21,7 @@ How it fits together:
 <p align="center"><img src="docs/img/screens.png" alt="The session list, a chat, a permission request, a question with buttons, and talk mode"></p>
 
 - **Sessions:** Claude Code in your own project folders, found automatically. Start sessions, or pick up ones already on your computer and watch them update live.
+- **New projects:** name one on the console. Your computer makes an empty folder in `ClauDS Projects` in your home folder, and Claude starts there. Set `CLAUDS_PROJECTS` to use another place.
 - **Talk mode:** speak, pause, and hear the answer. Then it listens again.
 - **Permissions on the console:** see exactly what will run or change, then A to allow or B to refuse.
 - **Questions:** Claude's choices become buttons. You can also type or speak your own answer.

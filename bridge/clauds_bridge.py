@@ -20,7 +20,7 @@ Uses whatever login Claude Code already has. Each person should run their own br
 """
 import array, asyncio, calendar, contextlib, base64, hashlib, hmac, io, ipaddress, json, math, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, wave, zipfile
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 HOME = os.path.expanduser(os.environ.get("CLAUDS_HOME", "~/.clauds"))
 MAX_FRAME = 12 << 20
 IMG_W, IMG_H = 384, 210
@@ -823,6 +823,23 @@ class Bridge:
                 out[n] = p
         return out
 
+    def new_project(self, name):
+        """Makes an empty folder for a project named on the console, and shares it. Returns the name it got."""
+        name = re.sub(r"\s+", " ", re.sub(r'[\x00-\x1f/\\:*?"<>|]', " ", name)).strip(" .")[:60].strip(" .")
+        if not name:
+            raise ValueError("That name won't work as a folder")
+        base = os.path.expanduser(os.environ.get("CLAUDS_PROJECTS", "~/ClauDS Projects"))
+        p = os.path.join(base, name)
+        if name.lower() in (n.lower() for n in self.projects()) or os.path.lexists(p):
+            raise ValueError("You already have a project with that name")
+        os.makedirs(base, exist_ok=True)
+        os.mkdir(p)
+        os.chmod(p, 0o755)
+        with self.cfg.change() as d:
+            d["projects"][name] = p
+        log("made a project folder:", p)
+        return name
+
     def about_project(self, name):
         """What Claude is told in a Home chat that belongs to a claude.ai project."""
         p = home_projects().get(name)
@@ -1289,6 +1306,12 @@ class Bridge:
             self.send("p", *(home_projects() if f[0] == "home" else self.projects()))
         elif typ == "N":
             kind, project = "code" if f[0] == "code" else "home", f[1] if len(f) > 1 else ""
+            if kind == "code" and f[2:3] == ["new"]:
+                try:
+                    project = self.new_project(project)
+                except (OSError, ValueError) as e:
+                    self.send("E", str(e) if isinstance(e, ValueError) else "Couldn't make that folder")
+                    return
             ps = self.projects() if kind == "code" else {}
             if project not in ps if kind == "code" else project and project not in home_projects():
                 self.send("E", "That project isn't shared any more")

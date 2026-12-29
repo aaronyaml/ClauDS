@@ -286,6 +286,28 @@ def one_list():
 one_list()
 
 
+def projects():
+    os.environ["CLAUDS_PROJECTS"] = T + "/made"
+    br, sent = b.Bridge(b.Config()), []
+    br.send = lambda t, *f, **k: sent.append((t, f))
+    new = lambda name: asyncio.run(br.handle("N", b"code\0" + name.encode() + b"\0new"))
+    new("Snake  game")
+    c = next(iter(x for x in br.chats.values() if x.project == "Snake game"))
+    ok(c.kind == "code" and c.cwd == T + "/made/Snake game" and os.path.isdir(c.cwd) and b.Config().d["projects"]["Snake game"] == c.cwd and sent[0][0] == "o", "a new project gets a folder and opens")
+    sent.clear()
+    new("snake GAME")
+    ok(sent[0][0] == "E" and len(os.listdir(T + "/made")) == 1, "the same name twice is refused")
+    for bad in ("", "..", " . ", "///"):
+        new(bad)
+    ok(len(os.listdir(T + "/made")) == 1, "names that can't be folders are refused")
+    new("../../escape")
+    new("/etc/x")
+    ok(sorted(os.listdir(T + "/made")) == ["Snake game", "escape", "etc x"] and not os.path.exists(T + "/escape"), "a name can't reach outside the projects folder")
+    with br.cfg.change() as d:
+        d["projects"] = {}
+projects()
+
+
 def fake_app(build):
     d = bytearray(0x2020 + 32 + 0x1E0 + 4096)  # a CIA's header and title, with nothing in it
     b.struct.pack_into("<IHHII", d, 0, 0x2020, 0, 0, 0, 0)

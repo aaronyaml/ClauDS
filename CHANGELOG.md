@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+- Start a new project from the console: pick **New session**, then **New project**, and type a name.
+
 ## 0.3.0
 
 - One list instead of Home and Code. Everything you start is a Claude Code session. Chats you already had, or sent from claude.ai, are in the same list.

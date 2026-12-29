@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
 COPY clauds_bridge.py qrcodegen.py /app/
 RUN mkdir -p /data/projects && chown -R node /data
 USER node
-ENV CLAUDS_HOME=/data/clauds CLAUDE_CONFIG_DIR=/data/claude HF_HOME=/data/models
+ENV CLAUDS_HOME=/data/clauds CLAUDS_PROJECTS=/data/projects CLAUDE_CONFIG_DIR=/data/claude HF_HOME=/data/models
 VOLUME /data
 EXPOSE 4747
 CMD ["/opt/py/bin/python", "/app/clauds_bridge.py"]

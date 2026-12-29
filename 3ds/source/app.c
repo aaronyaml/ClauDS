@@ -16,8 +16,8 @@ Canvas app_top = {400, 240, top_px, 0, 0, 400, 240}, app_bot = {320, 240, bot_px
 int app_dirty = 1;
 #define T (&app_top)
 #define B (&app_bot)
-#define VERSION "0.3.0"
-#define BUILD "11" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
+#define VERSION "0.4.0"
+#define BUILD "12" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
 #define OWN_TITLE 0x000400000FC1D500ull
 #define ELL "\xe2\x80\xa6"
 
@@ -323,7 +323,7 @@ void net_on_frame(char type, char *d, size_t n) {
         while (p < end && nitem < 200) { Item *i = items + nitem++; i->id = split(&p, end); i->title = split(&p, end); i->sub = split(&p, end); i->preview = split(&p, end); const char *f = split(&p, end); i->running = *f == '1'; i->chat = *f && f[1] == 'h'; }
         if (sel > nitem) sel = nitem;
         break; }
-    case 'p': { char *q = malloc(n + 1); if (!q) break; memcpy(q, d, n + 1); free(proj_buf); proj_buf = q; p = q; end = q + n; nproj = 0; proj_loaded = 1; while (p < end && nproj < 80) proj[nproj++] = split(&p, end); break; }
+    case 'p': { char *q = malloc(n + 1); if (!q) break; memcpy(q, d, n + 1); free(proj_buf); proj_buf = q; p = q; end = q + n; nproj = 0; proj_loaded = 1; while (p < end && nproj < 80) proj[nproj++] = split(&p, end); if (screen == S_PROJECTS && !sel && nproj) sel = 1; break; }
     case 'o': msgs_clear(); cards_drop(0); snprintf(chat_id, sizeof chat_id, "%s", split(&p, end)); snprintf(chat_title, sizeof chat_title, "%s", split(&p, end));
         chat_code = *split(&p, end) == 'c'; snprintf(chat_model, sizeof chat_model, "%s", split(&p, end)); snprintf(chat_mode, sizeof chat_mode, "%s", split(&p, end)); snprintf(chat_effort, sizeof chat_effort, "%s", split(&p, end)); photos = atoi(split(&p, end)); running = 0; sending = 0; if (screen != S_TALK && screen != S_SETTINGS && screen != S_CAMERA) go(S_CHAT); break;
     case 'h': if (n > 1) { if (*d == 't') step(d + 1); msg_add(*d, d + 1); } break;
@@ -499,12 +499,12 @@ static void draw_list(void) {
     gfx_noclip(B); gfx_text_center(B, &font_ui, 0, 219, 320, DIM, !list_loaded ? "Loading" ELL : sel > 0 && sel <= nitem ? "A open    Y delete    START quit" : "A open    START quit");
 }
 static void draw_projects(void) {
-    int n = nproj; top_bar("New session", bridge_name); gfx_text(T, &font_title, 12, 60, INK, "Which project?", -1);
-    static Doc d; const char *t = "These are project folders on your computer. Claude can read the one you pick, and asks here before it changes a file or runs a command."; doc_layout(&d, t, DOC_UI, 370); doc_draw(T, &d, t, 12, 100, 370);
+    int n = nproj + 1; top_bar("New session", bridge_name); gfx_text(T, &font_title, 12, 60, INK, "Which project?", -1);
+    static Doc d; const char *t = sel ? "These are project folders on your computer. Claude can read the one you pick, and asks here before it changes a file or runs a command." : "Type a name, and your computer makes an empty folder for it in \"ClauDS Projects\". Then tell Claude what to build."; doc_layout(&d, t, DOC_UI, 370); doc_draw(T, &d, t, 12, 100, 370);
     int vis = 5; if (sel - list_scroll >= vis) list_scroll = sel - vis + 1; if (sel < list_scroll) list_scroll = sel;
-    for (int k = list_scroll; k < n && k < list_scroll + vis; k++) { int y = 8 + (k - list_scroll) * ROW; if (k == sel) gfx_rrect(B, 8, y, 304, ROW - 2, 10, SURF); gfx_text_fit(B, &font_ui_b, 20, y + 10, 276, INK, proj[k]); }
-    if (!nproj) gfx_text_center(B, &font_ui, 0, 90, 320, DIM, proj_loaded ? "No projects yet. On your computer, run:" : "Loading" ELL);
-    if (!nproj && proj_loaded) gfx_text_center(B, &font_mono, 0, 112, 320, INK, "clauds_bridge.py sync on");
+    for (int k = list_scroll; k < n && k < list_scroll + vis; k++) { int y = 8 + (k - list_scroll) * ROW; if (k == sel) gfx_rrect(B, 8, y, 304, ROW - 2, 10, SURF); gfx_text_fit(B, &font_ui_b, 20, y + 10, 276, k ? INK : BLUE, k ? proj[k-1] : "+  New project"); }
+    if (!nproj) gfx_text_center(B, &font_ui, 0, 100, 320, DIM, proj_loaded ? "To show folders you already have, run:" : "Loading" ELL);
+    if (!nproj && proj_loaded) gfx_text_center(B, &font_mono, 0, 122, 320, INK, "clauds_bridge.py sync on");
     gfx_text_center(B, &font_ui, 0, 219, 320, DIM, "A choose    B back");
 }
 static void draw_chat(void) {
@@ -712,8 +712,13 @@ static void input(const Input *in) {
         app_dirty = 1; if (net_state != NET_READY) { toast("Reconnecting" ELL); break; }
         if (k > 0) open_chat(items[k-1].id); else { net_sendf('P', 1, "code"); sel = list_scroll = nproj = proj_loaded = 0; go(S_PROJECTS); } break; }
     case S_PROJECTS: {
-        int n = nproj; list_nav(in, n); int k = touch_row(in, 8, n); if (in->down & K_A) k = sel;
-        if (k >= 0 && k < n && proj_loaded) { if (net_state != NET_READY) toast("Not connected yet"); else { net_sendf('N', 2, "code", proj[k]); sel = 0; } } if (in->down & K_B) { sel = list_scroll = 0; go(S_LIST); } break; }
+        int n = nproj + 1; list_nav(in, n); int k = touch_row(in, 8, n); if (in->down & K_A) k = sel;
+        if (k >= 0 && k < n && proj_loaded) {
+            if (k != sel) { sel = k; app_dirty = 1; }
+            if (net_state != NET_READY) toast("Not connected yet");
+            else if (k) { net_sendf('N', 2, "code", proj[k-1]); sel = 0; }
+            else { char t[121] = ""; if (plat_keyboard(t, sizeof t, "Name your project", 0) && t[0]) net_sendf('N', 3, "code", t, "new"); app_dirty = 1; }
+        } if (in->down & K_B) { sel = list_scroll = 0; go(S_LIST); } break; }
     case S_CHAT: {
         chat_scroll(in);
         int yb = pressed_y(in, 8, 140, 148, 44);
