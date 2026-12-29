@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.0
+
+- Make your own mods: Claude can look through the files of a game you have and, once you approve the list, copy the ones it needs to your computer to work on. Games are only ever read.
+
 ## 0.6.0
 
 - Mods for your games: Claude can install, remove and restore them over Wi-Fi, once you approve on the console. Old mods are kept, and a dropped connection never leaves half a mod.

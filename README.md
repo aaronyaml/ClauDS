@@ -20,7 +20,7 @@ Your computer does the heavy lifting. The console is the comfy bit you hold.
 - 🗣️ **Talk.** Say something, pause, hear the answer.
 - 📸 **See.** Point the camera at a thing and ask about it.
 - ✨ **Start from nothing.** Name a new project and Claude gets going in a fresh folder.
-- 🕹️ **Mod your games.** Give Claude a mod and it goes on the SD card, wirelessly. Changed your mind? Taking it off, or putting it back, is one request.
+- 🕹️ **Mod your games.** Give Claude a mod, or make one together, and it goes on the SD card wirelessly. Changed your mind? Taking it off, or putting it back, is one request.
 - 🧰 **Make apps for the console, on the console.** Describe a homebrew app and play it a few minutes later.
 - 😴 **Close the lid.** Claude keeps working and your answer is there when you're back.
 
@@ -108,6 +108,8 @@ Ask for something like *"install the mod in this folder for my copy of Snake Que
 - If the Wi-Fi drops halfway, nothing changes. You never get half a mod.
 - ClauDS only touches that one game's mod folder. The game, your saves and the system stay as they are.
 
+**Make your own.** Try *"make the title screen of Snake Quest say my name"*. Claude looks through the game's files, asks to copy the ones it needs to your computer, changes them, and sends back a mod. Then you play it and say what to fix, because Claude can't see the game. Text, pictures, sounds and levels are fair game. Some games are much harder than others, and changing how a game's code works needs a `code.bin` you've dumped yourself with GodMode9. The files belong to the game's makers, so keep them to yourself and share only your changes.
+
 Mods need [Luma3DS](https://github.com/LumaTeam/Luma3DS) with **Enable game patching** ticked: hold SELECT while you turn the console on. ClauDS tells you if it's off. Code mods and plugins run inside the game, so stick to ones from people you trust.
 
 ## Updates
@@ -143,7 +145,7 @@ Here's the honest version.
 - The key is in `/3ds/ClauDS/config.txt` on the SD card and `~/.clauds/config.json` on your computer. Don't share either file. Lost your console? Run `python3 bridge/clauds_bridge.py devices`, then `forget <number>`.
 - Random numbers come from the secure generators built into your computer and console, with camera noise and button timing mixed in.
 - New sessions start in **Ask first**, and there's no "skip all permissions" mode. Anything you've already allowed in Claude Code's own settings stays allowed.
-- Claude can list folders and installed apps without asking. Files that identify your console or accounts are never readable.
+- Claude can list folders, installed apps and the files inside your games without asking. Copying a game's files asks first. Files that identify your console or accounts are never readable.
 - Updates come from this repository's releases, are checked against GitHub's checksum and aren't signed separately. The console refuses to update to anything that isn't ClauDS.
 - Everyone runs their own bridge with their own Claude sign-in. Don't host one for other people.
 

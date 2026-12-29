@@ -27,3 +27,8 @@ void sd_mod_end(void);
 const char *sd_mod_off(const char *id);  /* moves the game's mods to the backup folder */
 const char *sd_mod_back(const char *id); /* swaps in the newest ones from there */
 int  sd_mod_enabled(void);            /* Luma's "Enable game patching": 1 on, 0 off, -1 unknown */
+/* Copying a game's own files out. root is game:/<title ID> or update:/<title ID>, list has a path on each line.
+   start gives each file's size on a line of its own (free it) and the total. data fills o and returns 1 once everything has been read. */
+const char *sd_take_start(const char *root, const char *list, char **sizes, size_t *total);
+int  sd_take_data(char *o, size_t cap, size_t *n, size_t *done, const char **err);
+void sd_take_end(void);

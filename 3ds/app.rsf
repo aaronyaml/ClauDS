@@ -22,7 +22,7 @@ AccessControlInfo:
   UseExtSaveData          : false
   FileSystemAccess:
    - DirectSdmc
-   - CategorySystemApplication # other titles' names and icons
+   - CategorySystemApplication # other titles' names, icons and data files, for reading
    - CtrNandRo
   MemoryType              : Application
   SystemMode              : 64MB
@@ -133,7 +133,7 @@ AccessControlInfo:
    - soc:U
 SystemControlInfo:
   SaveDataSize: 0KB
-  RemasterVersion: 14
+  RemasterVersion: 15
   StackSize: 0x40000
   Dependency:
     ac: 0x0004013000002402

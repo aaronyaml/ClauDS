@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <stdint.h>
 #include <dirent.h>
 #include <unistd.h>
 #include <time.h>
@@ -46,6 +47,11 @@ static const char *inner(const char *p, int *twl) {
     if (!strncasecmp(p, "twl:/", 5)) { *twl = 1; return p + 4; }
     return NULL;
 }
+/* A game's own files: game:/<title ID>/path, or update:/<title ID>/path. Returns the path inside, starting with /. */
+static const char *in_game(const char *p, int *update) {
+    *update = !strncasecmp(p, "update:/", 8); if (!*update && strncasecmp(p, "game:/", 6)) return NULL;
+    p += *update ? 8 : 6; return sd_is_game(p) && p[16] == '/' ? p + 16 : NULL;
+}
 /* What identifies this console or its accounts stays private, even for reading. */
 static int secret(const char *p) {
     static const char *const S[] = {"movable.sed", "SecureInfo_", "LocalFriendCodeSeed_", "00010032", "00010038", NULL}; /* the last two are the friends and account saves */
@@ -54,6 +60,7 @@ static int secret(const char *p) {
 }
 int sd_can_read(const char *p) {
     int twl; const char *in = inner(p, &twl); if (in) return clean(in) && !secret(in);
+    if ((in = in_game(p, &twl))) return clean(in);
     return clean(p) && strcasecmp(p, "/3ds/ClauDS/config.txt") && strcasecmp(p, "/3ds/ClauDS/config.new"); /* those hold the key */
 }
 int sd_can_write(const char *p) {
@@ -63,7 +70,9 @@ int sd_can_write(const char *p) {
 }
 static char *full(const char *p, char *b, size_t n) { snprintf(b, n, "%s%s", plat_sd, p); return b; }
 static char *full_read(const char *p, char *b, size_t n) { /* the only way to internal storage: used for looking and reading, never for writing */
-    int twl; const char *in = inner(p, &twl), *root; if (!in) return full(p, b, n);
+    int twl; const char *in = inner(p, &twl), *root;
+    if (!in && (in = in_game(p, &twl))) { if (!(root = plat_game(strtoull(in - 16, NULL, 16), twl))) return NULL; snprintf(b, n, "%s%s", root, in); return b; }
+    if (!in) return full(p, b, n);
     if (!(root = plat_internal(twl))) return NULL;
     snprintf(b, n, "%s%s", root, in); return b;
 }
@@ -76,7 +85,7 @@ int sd_mkdirs(const char *p) {
 char *sd_list(const char *p, size_t *n) {
     char b[320]; DIR *d = full_read(p, b, sizeof b) ? opendir(b) : NULL; if (!d) return NULL;
     size_t cap = 4096, len = 0; char *o = malloc(cap); struct dirent *e; int count = 0;
-    while (o && (e = readdir(d)) && count++ < 1000) {
+    while (o && (e = readdir(d)) && count++ < 5000) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         char f[640]; struct stat s; snprintf(f, sizeof f, "%s/%s", b, e->d_name); int ok = !stat(f, &s);
         if (len + 300 > cap) { char *q = realloc(o, cap *= 2); if (!q) break; o = q; }
@@ -224,4 +233,42 @@ int sd_mod_enabled(void) {
     size_t n; char *s = sd_read("/luma/config.ini", &n, 64 << 10), *p; int on = -1; if (!s) return -1;
     s[n] = 0; if ((p = strstr(s, "enable_game_patching")) && (p = strchr(p, '='))) { while (*++p == ' ') { } on = *p == '1'; }
     free(s); return on;
+}
+
+/* ---- copying a game's files to the computer: the list is agreed first, then their contents go one after the other ---- */
+static struct { char *list; const char *at; FILE *f; size_t left, total, done; char root[40]; } tk;
+static const char *take_line(const char *s, char *p, size_t cap) { /* one path in the game per line, starting with / */
+    const char *e = strchr(s, '\n'); if (!e || *s != '/' || snprintf(p, cap, "%s%.*s", tk.root, (int)(e - s), s) >= (int)cap) return NULL;
+    return e + 1;
+}
+void sd_take_end(void) { if (tk.f) fclose(tk.f); free(tk.list); memset(&tk, 0, sizeof tk); plat_game(0, 0); }
+const char *sd_take_start(const char *root, const char *list, char **sizes, size_t *total) {
+    static char m[320]; char p[260]; int files = 0; size_t len = 0; long n; const char *s = list;
+    sd_take_end(); snprintf(tk.root, sizeof tk.root, "%s", root); *sizes = malloc(strlen(list) * 6 + 16); if (!*sizes) return "Not enough memory";
+    **sizes = 0;
+    while (*s) {
+        const char *e = NULL; const char *next = take_line(s, p, sizeof p);
+        if (!next || !sd_can_read(p) || (*p != 'g' && *p != 'u')) e = "The list of files is wrong";
+        else if (sd_exists(p, &n) != 1) { if (plat_game_err) snprintf(m, sizeof m, "The console wouldn't open that game's files (%08lX)", (unsigned long)plat_game_err); else snprintf(m, sizeof m, "The game has no file called %s", p + strlen(root)); e = m; }
+        else if (++files > 5000 || (tk.total += n) > 1u << 30) e = "That's too much at once";
+        if (e) { free(*sizes); *sizes = NULL; tk.total = 0; return e; }
+        len += sprintf(*sizes + len, "%ld\n", n); s = next;
+    }
+    if (!files) { free(*sizes); *sizes = NULL; return "No files were asked for"; }
+    *total = tk.total; if (!(tk.list = strdup(list))) { free(*sizes); *sizes = NULL; return "Not enough memory"; }
+    tk.at = tk.list; return NULL;
+}
+int sd_take_data(char *o, size_t cap, size_t *n, size_t *done, const char **err) {
+    *n = 0; *err = NULL; if (!tk.list) { *err = "Nothing is being copied"; return 1; }
+    for (int files = 0; *n < cap && files < 16; ) {
+        if (!tk.f) {
+            char p[260]; long l; if (!*tk.at || tk.done == tk.total) break;
+            tk.at = take_line(tk.at, p, sizeof p); char b[320]; files++;
+            if (sd_exists(p, &l) != 1 || !full_read(p, b, sizeof b) || !(tk.f = fopen(b, "rb"))) { *err = "Couldn't read the game's files"; return 1; }
+            tk.left = l;
+        }
+        size_t k = cap - *n < tk.left ? cap - *n : tk.left; if (k && fread(o + *n, 1, k, tk.f) != k) { *err = "Couldn't read the game's files"; return 1; }
+        *n += k; tk.left -= k; tk.done += k; if (!tk.left) { fclose(tk.f); tk.f = NULL; }
+    }
+    *done = tk.done; return tk.done == tk.total;
 }

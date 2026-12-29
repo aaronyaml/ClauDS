@@ -70,3 +70,5 @@ Requests to change the SD card go bridge → console as `f` (ID, operation, path
 3. When the last byte arrives, the game's old folder moves to the backup folder and the new one takes its place. If the link drops, 30 seconds pass without data, or the person presses B, the collected files are deleted and the game's folder is untouched.
 
 `modoff` moves a game's mods to the backup folder. `modback` swaps the newest backup in. Both ask first. `patching` reports whether Luma's game patching is on.
+
+To make a mod, Claude needs the game's own files. `list` and `read` accept `game:/<title ID>/path`, or `update:/` for the game's update. `modtake` asks to copy several: its path is `game:/<title ID>` and its data has one file path on each line. Once approved, it answers with each file's size, then every `takedata` returns the next piece of their contents, joined in that order.

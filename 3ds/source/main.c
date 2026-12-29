@@ -163,6 +163,15 @@ const char *plat_internal(int twl) {
     if (!ok[twl]) ok[twl] = R_SUCCEEDED(archiveMount(twl ? ARCHIVE_NAND_TWL_FS : ARCHIVE_NAND_CTR_FS, fsMakePath(PATH_EMPTY, ""), N[twl]));
     return ok[twl] ? R[twl] : NULL;
 }
+uint32_t plat_game_err;
+const char *plat_game(uint64_t id, int update) {
+    static u64 open; static int open_up; if (id && open == id && open_up == update) return "game:";
+    if (open) romfsUnmount("game");
+    open = 0; plat_game_err = 0; if (!id) return NULL;
+    static const FS_MediaType M[] = {MEDIATYPE_SD, MEDIATYPE_GAME_CARD, MEDIATYPE_NAND}; Result r = 0;
+    for (int i = 0; i < (update ? 1 : 3); i++) { r = romfsMountFromTitle(update ? id | 0xE00000000ull : id, M[i], "game"); if (R_SUCCEEDED(r)) { open = id; open_up = update; return "game:"; } if (!i || R_SUMMARY(r) != RS_NOTFOUND) plat_game_err = r; }
+    return NULL;
+}
 static u64 *app_ids; static u32 app_n[2], app_i;
 int plat_apps_start(void) {
     free(app_ids); app_ids = NULL; app_i = app_n[0] = app_n[1] = 0; if (R_FAILED(amInit())) return 0;

@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(R, "bridge"))
 import clauds_bridge as b
 
 with open(os.path.join(T, "stub.c"), "w") as f:
-    f.write('#include "plat.h"\nconst char *plat_sd = "%s/sd";\nuint32_t plat_ms(void) { static uint32_t n; return ++n; }\nconst char *plat_internal(int twl) { return twl ? 0 : "%s/nand"; }\n' % (T, T))
+    f.write('#include "plat.h"\nconst char *plat_sd = "%s/sd";\nuint32_t plat_ms(void) { static uint32_t n; return ++n; }\nconst char *plat_internal(int twl) { return twl ? 0 : "%s/nand"; }\nuint32_t plat_game_err; const char *plat_game(uint64_t id, int update) { return 0; }\n' % (T, T))
 S = os.path.join(R, "3ds", "source")
 subprocess.check_call(["gcc", "-shared", "-fPIC", "-O1", "-std=gnu11", "-I" + S, S + "/crypto.c", S + "/sdcard.c", T + "/stub.c", "-o", T + "/lib.so"])
 c = ctypes.CDLL(T + "/lib.so")
@@ -73,9 +73,9 @@ c.sd_read.restype, c.sd_read.argtypes = ctypes.c_void_p, [ctypes.c_char_p, ctype
 size = ctypes.c_size_t()
 ok(c.sd_can_read(b"nand:/rw/sys/log.txt") and c.sd_can_read(b"nand:/") and ctypes.string_at(c.sd_read(b"nand:/rw/sys/log.txt", ctypes.byref(size), 100), 6) == b"inside", "internal storage can be read")
 ok(not c.sd_read(b"twl:/x", ctypes.byref(size), 100), "internal storage that won't open is just missing")
-for p in (b"nand:/private/movable.sed", b"NAND:/private/MOVABLE.SED", b"nand:/rw/sys/SecureInfo_A", b"nand:/data/ab/sysdata/00010038/00000000", b"nand:/../sd/x", b"nand:x", b"sdmc:/3ds/ClauDS/config.txt"):
+for p in (b"game:/0004000000055D00/../../sd/3ds/ClauDS/config.txt", b"game:/0004001000021000/a", b"game:/x", b"game:/0004000000055D00", b"update:/000400000FC1D500/a", b"nand:/private/movable.sed", b"NAND:/private/MOVABLE.SED", b"nand:/rw/sys/SecureInfo_A", b"nand:/data/ab/sysdata/00010038/00000000", b"nand:/../sd/x", b"nand:x", b"sdmc:/3ds/ClauDS/config.txt"):
     ok(not c.sd_can_read(p), "should refuse reading " + repr(p))
-for p in (b"nand:/rw/sys/log.txt", b"nand:/new.txt", b"NAND:/3ds/x", b"nand:/3ds/x", b"twl:/3ds/x", b"/nand:/3ds/x", b"/3ds/nand:/x"):
+for p in (b"game:/0004000000055D00/a.bin", b"update:/0004000000055D00/a.bin", b"nand:/rw/sys/log.txt", b"nand:/new.txt", b"NAND:/3ds/x", b"nand:/3ds/x", b"twl:/3ds/x", b"/nand:/3ds/x", b"/3ds/nand:/x"):
     ok(not c.sd_can_write(p) and c.sd_write(p, b"x", 1) is not None and c.sd_delete(p) is not None, "internal storage is never written: " + repr(p))
 ok(sorted(os.path.join(d, f)[len(T):] for d, _, fs in os.walk(T + "/nand") for f in fs) == ["/nand/private/movable.sed", "/nand/rw/sys/log.txt"] and open(T + "/nand/rw/sys/log.txt").read() == "inside", "and is unchanged")
 c.sd_write_start.restype, c.sd_write_start.argtypes = ctypes.c_char_p, [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
@@ -285,7 +285,7 @@ async def mods():
     srv, tools = await asyncio.start_server(br.client, "127.0.0.1", 0), await asyncio.start_server(br.mcp_client, "127.0.0.1", 0, limit=16 << 20)
     with open(card + "/3ds/ClauDS/config.txt", "w") as f:
         f.write("key=%s\nhost=127.0.0.1:%d\n" % (key.hex(), srv.sockets[0].getsockname()[1]))
-    env = {**os.environ, "CLAUDS_SD": card, "CLAUDS_MCP": "%d:%s" % (tools.sockets[0].getsockname()[1], br.mcp_token)}
+    env = {**os.environ, "CLAUDS_SD": card, "CLAUDS_GAME": T + "/game", "CLAUDS_MCP": "%d:%s" % (tools.sockets[0].getsockname()[1], br.mcp_token)}
 
     def make(folder, files):
         for p, d in files.items():
@@ -348,6 +348,27 @@ async def mods():
         ok(not good and "can't have mods" in t.replace("isn't a game or app that can have mods", "can't have mods"), "no mods for " + title)
     good, t = await use(b"", "console_mod_install", folder="bad", title_id=game, reason="Test")
     ok(not good and "Nothing in that folder" in t, "a folder with nothing to load")
+    inside = {"message/title.msbt": b"MsgStdBn" + os.urandom(3000), "message/empty.bin": b"", "stage/big.sarc": os.urandom(600000), **{"icons/%02d.bin" % i: os.urandom(i) for i in range(40)}}
+    for p, d in inside.items():
+        os.makedirs(os.path.dirname(T + "/game/" + p), exist_ok=True)
+        with open(T + "/game/" + p, "wb") as f:
+            f.write(d)
+    good, t = await use(b"", "console_game_files", title_id=game, folder="/", deep="true")
+    ok(good and "/stage/big.sarc\t600000" in t and "/message/\n" in t, "a game's files can be listed: " + t[:200])
+    good, t = await use(b"", "console_game_files", title_id=game, folder="/", update="true")
+    ok(not good and "D9004676" in t, "the system's own error reaches Claude: " + t)
+    good, t = await use(b"press B\n", "console_game_copy", title_id=game, paths="/message", reason="Test")
+    ok(not good and "said no" in t and not os.path.exists(work + "/from-console/" + game), "a refused copy leaves nothing")
+    good, t = await use(b"press A\n", "console_game_copy", title_id=game, paths="/message\n/stage/big.sarc\n/icons/", reason="Test")
+    ok(good and tree(work + "/from-console/" + game + "/romfs") == inside, "a game's files arrive whole: " + t)
+    good, t = await use(b"press A\n", "console_game_copy", title_id=game, paths="/message/empty.bin", reason="Test")
+    ok(good, "an empty file on its own: " + t)
+    for p in ("/nope.bin", "/../card/3ds/ClauDS/config.txt"):
+        good, t = await use(b"press A\n", "console_game_copy", title_id=game, paths=p, reason="Test")
+        ok(not good, "can't copy " + p)
+    good, t = await use(b"", "console_game_files", title_id="0004001000021000", folder="/")
+    ok(not good, "system titles stay closed")
+    ok(tree(T + "/game") == inside, "and the game itself is unchanged")
     real, b.Bridge.fileop = b.Bridge.fileop, None
 
     async def stop(self, op, path, reason="", data=b""):  # the link drops halfway

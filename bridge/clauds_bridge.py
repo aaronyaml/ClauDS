@@ -20,7 +20,7 @@ Uses whatever login Claude Code already has. Each person should run their own br
 """
 import array, asyncio, calendar, contextlib, base64, hashlib, hmac, io, ipaddress, json, math, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, wave, zipfile
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 HOME = os.path.expanduser(os.environ.get("CLAUDS_HOME", "~/.clauds"))
 MAX_FRAME = 12 << 20
 IMG_W, IMG_H = 384, 210
@@ -588,7 +588,7 @@ SYSTEM = (
     "To show the user a picture, write ![short description](path) on its own line, with a path inside the working directory or an https address. "
 )
 SYSTEM_CODE = (
-    "You can also work on the console itself through the console_* tools: see which apps are installed, list and read its SD card and internal storage, and install, replace or delete files on it. You can also add, remove and restore mods for one game (console_mod_*). "
+    "You can also work on the console itself through the console_* tools: see which apps are installed, list and read its SD card and internal storage, and install, replace or delete files on it. You can also add, remove and restore mods for one game (console_mod_*), and make new ones from the game's own files (console_game_*). "
     "Before you suggest or install an app, use console_apps to see if the user already has it. Internal storage (nand:/ and twl:/) is read-only. "
     "The console asks the user to approve every one of those except listing. Say in the reason field, in plain words, what the action is for. "
     "Read console_guide before you write a 3DS app or change a mod. Only /3ds, /Themes, /Splashes and one game's own mod folders can be written; never try to change firmware, Luma itself or boot files, or suggest doing so by hand."
@@ -611,7 +611,7 @@ def note(name, inp):
     if name in ("Task", "Agent"):
         return "Helper: " + g("description")[:80]
     if name.startswith("mcp__console__"):
-        return {"console_list": "Looking at the SD card", "console_apps": "Checking which apps are installed", "console_guide": "Reading the 3DS guide", "console_mods": "Checking which games have mods", "console_mod_install": "Asking to install a mod", "console_mod_remove": "Asking to remove mods", "console_mod_restore": "Asking to put mods back"}.get(name[14:], "Asking about your SD card")
+        return {"console_list": "Looking at the SD card", "console_apps": "Checking which apps are installed", "console_guide": "Reading the 3DS guide", "console_game_files": "Looking through a game's files", "console_game_copy": "Asking to copy a game's files", "console_mods": "Checking which games have mods", "console_mod_install": "Asking to install a mod", "console_mod_remove": "Asking to remove mods", "console_mod_restore": "Asking to put mods back"}.get(name[14:], "Asking about your SD card")
     if name in ("AskUserQuestion", "TodoWrite", "TaskCreate", "TaskUpdate", "ToolSearch"):
         return ""
     return name.split("__")[-1].replace("_", " ")
@@ -1825,7 +1825,7 @@ class Bridge:
             d = json.loads(await r.readline())
             if not hmac.compare_digest(str(d.get("token", "")), self.mcp_token):
                 return
-            if d["op"] not in ("apps", "list", "read", "write", "delete", "mods", "moddata", "modoff", "modback", "patching"):  # updates come from the bridge alone
+            if d["op"] not in ("apps", "list", "read", "write", "delete", "mods", "moddata", "modoff", "modback", "patching", "modtake", "takedata"):  # updates come from the bridge alone
                 return
             ok, data = await self.fileop(d["op"], d["path"], d.get("reason", ""), base64.b64decode(d.get("data", "")))
             w.write(json.dumps({"ok": ok, "data": base64.b64encode(data).decode()}).encode() + b"\n")
@@ -1891,7 +1891,18 @@ Mods for a game or app the user has (Luma3DS game patching)
 - locale.txt holds a region and language, such as: JPN JP
 - A plugin made for one game goes in /luma/plugins/<title ID>/<name>.3gx with console_write. It needs a Luma3DS with the plugin loader (13.0 or later), turned on in its Rosalina menu.
 - If a game crashes after a mod, use console_mod_remove. The console itself still starts, because only that game's folder changed.
-- Use mods the user gave you or asked for, from the author's own page where you can. Don't fetch games, or whole files copied from a game the user doesn't own."""
+- Use mods the user gave you or asked for, from the author's own page where you can. Don't fetch games, or whole files copied from a game the user doesn't own.
+
+Making a mod
+- Agree on the idea first, then start with one small visible change and get it working before doing more.
+- console_game_files lists a game's own data files. Look for telling names: messages or text, layout or menu, textures, sound, stage or level. console_game_copy copies the ones you need into from-console/<title ID>/romfs/. Take only what you need: games are big and the link is slow.
+- If the game has an update, look with update set to true as well. The update's copy of a file is usually the one the game uses.
+- Work out each file's format from its first bytes, not its name. Common ones: NARC, SARC and darc (archives), Yaz0 and LZ10/LZ11 (compression), MsgStdBn (text), CGFX (models and textures), CLIM and FLIM (images), CWAV and CSTM (sound), CFNT (fonts). Write small Python tools in the project to unpack and repack them, or use a well-known one after asking the user.
+- Before changing anything, prove the tools: unpack and repack an untouched file and check the result is identical, or at least decodes the same. Keep the size, format, alignment and compression the game expects.
+- Keep the originals in from-console/ untouched. Build the mod in its own folder with only changed files, at the same path under romfs/, then use console_mod_install. The user tries it in the game and tells you what they see: you can't see the game yourself, so never say it works before they do.
+- The game's program code (.code) can't be read through ClauDS. For a code patch, the user can dump code.bin with GodMode9. Make code.ips from the original and changed copies, and be clear that a wrong patch will crash that game until the mod is removed.
+- Don't make up cheat codes or memory addresses. They depend on the exact version of the game.
+- The copied files belong to the game's makers. They're for this user's own mod: don't publish or upload them, or commit them to a public repository. Share only a patch or files the user made."""
 TOOLS = [
     ("console_guide", "How to build and install an app for the user's 3DS/2DS, and how mods for games work. Read before doing either.", {}, []),
     ("console_apps", "List the apps and games installed on the console: HOME Menu titles, and homebrew in /3ds. Check it before suggesting or installing an app.", {}, []),
@@ -1900,6 +1911,8 @@ TOOLS = [
     ("console_install", "Install or update a .3dsx app. The user approves it on the console.", {"file": "Built .3dsx in the working directory", "name": "App name: letters, digits, - and _", "reason": "What the app does, shown to the user"}, ["file", "name", "reason"]),
     ("console_write", "Put a file on the SD card, inside /3ds, /Themes, /Splashes or one game's mod folder. An existing file is backed up. The user approves it on the console.", {"file": "File in the working directory", "path": "Where it goes on the SD card", "reason": "Plain-language purpose, shown to the user"}, ["file", "path", "reason"]),
     ("console_delete", "Delete a file from the SD card. A backup is kept. The user approves it on the console.", {"path": "File on the SD card", "reason": "Plain-language purpose, shown to the user"}, ["path", "reason"]),
+    ("console_game_files", "List the data files inside a game or app the user has, to make a mod from. Doesn't ask.", {"title_id": "The game's 16-digit title ID, starting 00040000", "folder": "Folder inside the game, such as / or /message", "update": "true to look in the game's update instead (default false)", "deep": "true to include every folder below it (default false)"}, ["title_id", "folder"]),
+    ("console_game_copy", "Copy data files out of a game the user has into ./from-console/<title ID>/ to make a mod from. Read console_guide first. The user approves the list on the console.", {"title_id": "The game's 16-digit title ID", "paths": "Files or folders inside the game, one per line, such as /message/title.msbt", "reason": "Plain-language purpose, shown to the user", "update": "true to copy from the game's update instead (default false)"}, ["title_id", "paths", "reason"]),
     ("console_mods", "List the games that have mods or plugins, those with a backup to restore, and whether Luma's game patching is on.", {}, []),
     ("console_mod_install", "Install a mod for one game, replacing any it has (they're backed up). Read console_guide first. The user approves it on the console.", {"folder": "Folder in the working directory that directly holds code.ips, romfs/ and so on", "title_id": "The game's 16-digit title ID, starting 00040000", "reason": "What the mod does and where it came from, shown to the user"}, ["folder", "title_id", "reason"]),
     ("console_mod_remove", "Remove all of one game's mods. A backup is kept. The user approves it on the console.", {"title_id": "The game's 16-digit title ID", "reason": "Plain-language purpose, shown to the user"}, ["title_id", "reason"]),
@@ -2048,6 +2061,65 @@ def mcp_main():
         if name == "console_delete":
             ok, r = op("delete", a["path"], a["reason"])
             return ok, r.decode("utf-8", "replace")
+        if name in ("console_game_files", "console_game_copy"):
+            title, up = a["title_id"].strip().upper(), str(a.get("update", "")).lower() == "true"
+            base = ("update:/" if up else "game:/") + title
+
+            def look(folder, deep, most=4000):
+                """Everything in a folder of the game, as [(path, size or None for a folder)]."""
+                out, todo = [], [folder.rstrip("/")]
+                while todo and len(out) < most:
+                    d = todo.pop(0)
+                    ok, r = op("list", base + (d or "/"))
+                    if not ok:
+                        raise ValueError("%s: %s" % (d or "/", r.decode("utf-8", "replace")))
+                    for x in sorted(r.decode("utf-8", "replace").splitlines()):
+                        n, _, size = x.partition("\t")
+                        out.append((d + "/" + n.rstrip("/"), None if n.endswith("/") else int(size)))
+                        if n.endswith("/") and deep:
+                            todo.append(d + "/" + n.rstrip("/"))
+                return out, bool(todo)
+
+            if name == "console_game_files":
+                files, more = look("/" + a["folder"].strip("/ "), str(a.get("deep", "")).lower() == "true")
+                return True, ("\n".join(p + "/" if n is None else "%s\t%d" % (p, n) for p, n in files) or "(empty)") + ("\n(there's more: look in one folder at a time)" if more else "")
+            want = []
+            for p in a["paths"] if isinstance(a["paths"], list) else a["paths"].splitlines():
+                p = "/" + p.strip().strip("/")
+                near = dict(look(os.path.dirname(p), False)[0]) if p != "/" else {"/": None}
+                if p not in near:
+                    raise ValueError("The game has no %s" % p)
+                if near[p] is None:
+                    inside, more = look(p, True)
+                    if more:
+                        raise ValueError("%s has too many files. Pick smaller folders." % p)
+                    want += [q for q, n in inside if n is not None]
+                else:
+                    want.append(p)
+            want = list(dict.fromkeys(want))
+            to = os.path.join(root, "from-console", title, "update-romfs" if up else "romfs")
+            for p in want:
+                if os.path.commonpath([os.path.realpath(to), os.path.realpath(to + p)]) != os.path.realpath(to):
+                    raise ValueError("That file's name can't be used here: " + p)
+            ok, r = op("modtake", base, a["reason"], "".join(p + "\n" for p in want).encode())
+            if not ok:
+                return ok, r.decode("utf-8", "replace")
+            sizes, buf = [int(x) for x in r.split()], b""
+            left = sum(sizes)
+            for p, size in zip(want, sizes):
+                os.makedirs(os.path.dirname(to + p), exist_ok=True)
+                with open(to + p + ".part", "wb") as f:
+                    while size:
+                        if not buf:
+                            ok, buf = op("takedata", base)
+                            if not ok or not buf:
+                                f.close()
+                                os.remove(f.name)
+                                return False, "%s What arrived before that is in %s" % (buf.decode("utf-8", "replace"), os.path.relpath(to, root))
+                        n = f.write(buf[:size])
+                        buf, size, left = buf[n:], size - n, left - n
+                os.replace(to + p + ".part", to + p)
+            return True, "Copied %d files (%d bytes) to %s" % (len(want), sum(sizes), os.path.relpath(to, root))
         if name == "console_mods":
             ok, d = op("apps", "")
             names = {x[2].upper(): x[0] for x in (l.split("\t") for l in d.decode("utf-8", "replace").splitlines()) if ok and len(x) > 2}
