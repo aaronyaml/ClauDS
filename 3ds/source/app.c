@@ -16,6 +16,9 @@ Canvas app_top = {400, 240, top_px, 0, 0, 400, 240}, app_bot = {320, 240, bot_px
 int app_dirty = 1;
 #define T (&app_top)
 #define B (&app_bot)
+#define VERSION "0.1.9"
+#define BUILD "9" /* the same as RemasterVersion in app.rsf: the bridge offers an update when it has a higher one */
+#define OWN_TITLE 0x000400000FC1D500ull
 #define ELL "\xe2\x80\xa6"
 
 /* ---- state ---- */
@@ -25,8 +28,8 @@ static uint32_t now_ms;
 typedef struct { char role; char *text; size_t n, cap; Doc doc; int kind; char id[24]; int iw, ih; uint16_t *px; int asked, stale; } Msg;
 static Msg *msgs; static int nmsg, capmsg;
 typedef struct { char *id, *title, *sub, *preview; int running; } Item;
-static Item items[60]; static int nitem, sel, list_scroll, tab, list_loaded; static char *list_buf;
-static char *proj[40]; static int nproj; static char *proj_buf;
+static Item items[200]; static int nitem, sel, list_scroll, tab, list_loaded; static char *list_buf;
+static char *proj[80]; static int nproj, nhomeproj, proj_loaded; static char *proj_buf;
 static int displaced; /* another console took over; wait for the user before reconnecting */
 static char chat_id[40], chat_title[80], chat_model[24], chat_mode[24], chat_effort[16]; static int chat_code, running, sending;
 static char draft[4000], unsent[4000], status[96]; static uint32_t status_until;
@@ -40,6 +43,8 @@ typedef struct { int kind; char id[48]; char *buf; const char *title, *detail; c
     char op[8]; const char *path; const char *data; size_t dn; char own[600]; } Card;
 #define MAXC 8
 static Card cards[MAXC]; static int ncard, card_scroll; static uint32_t card_t;
+/* An SD card job the user has allowed. It runs a little each frame, and the first card stays up to show how far it is. */
+enum { J_NONE, J_SHOW, J_RUN, J_WRITE }; static int job; static size_t job_done; static uint32_t job_t, quit_at;
 
 static void toast(const char *s) { snprintf(status, sizeof status, "%s", s); status_until = now_ms + 4000; app_dirty = 1; }
 
@@ -93,7 +98,7 @@ static const struct { const char *pre, *one, *many; int uniq; } KIND[] = {
     {"$ ", "ran a command", "ran %d commands", 0}, {"Reading the 3DS", "read the 3DS app guide", "read the 3DS app guide", 0}, {"Reading ", "read a file", "read %d files", 1},
     {"Editing ", "edited a file", "edited %d files", 1}, {"Writing ", "wrote a file", "wrote %d files", 1}, {"Searching the web", "searched the web", "searched the web %d times", 0},
     {"Searching for", "searched the project", "searched the project %d times", 0}, {"Opening ", "opened a web page", "opened %d web pages", 1}, {"Helper", "used a helper", "used %d helpers", 0},
-    {"Looking at the SD", "looked at the SD card", "looked at the SD card", 0}, {"Asking about", "used the SD card", "used the SD card %d times", 0}, {"", "used a tool", "used %d tools", 0}};
+    {"Looking at the SD", "looked at the SD card", "looked at the SD card", 0}, {"Checking which apps", "checked the installed apps", "checked the installed apps", 0}, {"Asking about", "used the SD card", "used the SD card %d times", 0}, {"", "used a tool", "used %d tools", 0}};
 #define NKIND (int)(sizeof KIND / sizeof *KIND)
 static int kind_of(const char *t) { int k = 0; while (strncmp(t, KIND[k].pre, strlen(KIND[k].pre))) k++; return k; }
 /* Sums up the steps among messages a to b-1, in the order they first happened. */
@@ -180,12 +185,13 @@ static void talk_tick(void) {
 /* ---- cards ---- */
 static void card_pop(void) {
     if (!ncard) return;
+    job = J_NONE;
     free(cards[0].buf); free(cards[0].body); doc_free(&cards[0].doc);
     memmove(cards, cards + 1, sizeof cards[0] * --ncard); card_scroll = 0; card_t = now_ms; app_dirty = 1;
 }
 static void cards_drop(int files_too) { /* the bridge re-sends whatever is still open */
     for (int i = 0; i < ncard; ) {
-        if (cards[i].kind == C_FILE && !files_too) { i++; continue; }
+        if ((cards[i].kind == C_FILE && !files_too) || (!i && job)) { i++; continue; } /* a job that has started is finished, even if the link drops */
         free(cards[i].buf); free(cards[i].body); doc_free(&cards[i].doc);
         memmove(cards + i, cards + i + 1, sizeof cards[0] * (--ncard - i));
     }
@@ -208,17 +214,38 @@ static void card_answer(int yes) {
     Card *c = cards;
     if (c->kind == C_PERMIT) net_sendf('A', 2, c->id, yes ? "1" : "0");
     else if (c->kind == C_FILE) {
-        if (!yes) file_say(c->id, 0, "The user said no on the console.");
-        else if (!strcmp(c->op, "read")) {
-            size_t n = 0; char *d = sd_read(c->path, &n, 4u << 20);
-            if (d) file_reply(c->id, 1, d, n); else file_say(c->id, 0, "Couldn't read that file (4 MB is the most).");
-            free(d);
-        } else {
-            const char *e = !strcmp(c->op, "write") ? sd_write(c->path, c->data, c->dn) : sd_delete(c->path);
-            file_say(c->id, !e, e ? e : "Done."); toast(e ? e : !strcmp(c->op, "write") ? "Saved to the SD card" : "Deleted (backup kept)");
-        }
+        if (yes) { job = J_SHOW; job_done = 0; app_dirty = 1; return; }
+        file_say(c->id, 0, "The user said no on the console.");
     }
     card_pop();
+}
+static int is_app(const char *path) { size_t l = strlen(path); return l > 5 && !strcasecmp(path + l - 5, ".3dsx"); }
+static void job_tick(void) {
+    Card *c = cards; const char *e = NULL; int up = !strcmp(c->op, "update"), w = up || !strcmp(c->op, "write");
+    if (job == J_SHOW) { job = J_RUN; return; } /* one frame first, so the screen says what's happening */
+    if (job == J_RUN && w) { if (!(e = up ? plat_update_start(c->data, c->dn) : sd_write_start(c->path, c->data, c->dn))) { job = J_WRITE; return; } }
+    else if (job == J_WRITE) {
+        uint32_t t = plat_ms(); int end; while (!(end = up ? plat_update_step(&job_done, &e) : sd_write_step(32768, &job_done, &e)) && plat_ms() - t < 40) { }
+        if (!end) { if (now_ms - job_t > 120) { job_t = now_ms; app_dirty = 1; } return; }
+    }
+    if (up) { file_say(c->id, !e, e ? e : "Updated."); toast(e ? e : "Updated. Starting the new version" ELL); if (!e) quit_at = now_ms + 1500; }
+    else if (!strcmp(c->op, "read")) {
+        size_t n = 0; char *d = sd_read(c->path, &n, 4u << 20);
+        if (d) file_reply(c->id, 1, d, n); else file_say(c->id, 0, "Couldn't read that file (4 MB is the most).");
+        free(d);
+    } else {
+        if (!w) e = sd_delete(c->path);
+        file_say(c->id, !e, e ? e : "Done."); toast(e ? e : !w ? "Deleted (backup kept)" : is_app(c->path) ? "Installed. It's in the Homebrew Launcher" : "Saved to the SD card");
+    }
+    card_pop();
+}
+/* The list of installed apps, built one title a frame so the screen never stops. */
+static char *apps_buf, apps_id[48]; static size_t apps_n;
+static void apps_end(void) { free(apps_buf); apps_buf = NULL; apps_n = 0; }
+static void apps_tick(void) {
+    char l[400] = ""; int more = plat_apps_next(l, sizeof l); size_t k = strlen(l);
+    if (k) { char *q = realloc(apps_buf, apps_n + k + 1); if (q) { apps_buf = q; memcpy(q + apps_n, l, k + 1); apps_n += k; } }
+    if (!more) { file_reply(apps_id, 1, apps_buf, apps_n); apps_end(); }
 }
 static void card_choose(void) {
     Card *c = cards; size_t n = strlen(c->id) + 1; char b[4200]; memcpy(b, c->id, n);
@@ -231,26 +258,51 @@ static void card_other(void) {
     card_t = plat_ms(); app_dirty = 1;
 }
 static void human(char *o, size_t cap, long n) { if (n < 1024) snprintf(o, cap, "%ld bytes", n); else if (n < 1 << 20) snprintf(o, cap, "%ld KB", (n + 512) >> 10); else snprintf(o, cap, "%ld.%ld MB", n >> 20, (n * 10 >> 20) % 10); }
+/* Which title an installer file is for, or 0. This is the ID the system will install it under. */
+static uint64_t cia_title(const uint8_t *d, size_t n) {
+    #define LE(o) ((uint32_t)d[o] | (uint32_t)d[(o)+1] << 8 | (uint32_t)d[(o)+2] << 16 | (uint32_t)d[(o)+3] << 24)
+    #define UP(x) (((uint64_t)(x) + 63) & ~63ull)
+    if (n < 0x2020 || LE(0) != 0x2020) return 0;
+    uint64_t o = UP(0x2020) + UP(LE(8)) + UP(LE(12)); if (o + 0x1E0 > n || d[o] || d[o+1] != 1 || d[o+2] || d[o+3] != 4) return 0;
+    uint64_t t = 0; for (int i = 0; i < 8; i++) t = t << 8 | d[o + 0x18C + i]; return t;
+    #undef LE
+    #undef UP
+}
 static void file_request(char *d, size_t n) { /* id, op, path, reason, data... */
     char *id = d, *end = d + n, *op = id + strlen(id) + 1; if (op >= end) return;
     char *path = op + strlen(op) + 1; if (path >= end) return;
     char *why = path + strlen(path) + 1; if (why > end) return;
     char *data = why + strlen(why) + 1; size_t dn = data <= end ? end - data : 0;
+    if (!strcmp(op, "apps")) { /* names only, so it doesn't ask */
+        if (apps_buf) { file_say(id, 0, "Already looking, try again in a moment."); return; }
+        if (!plat_apps_start() || !(apps_buf = calloc(1, 1))) { file_say(id, 0, "The console wouldn't say what's installed."); return; }
+        apps_n = 0; snprintf(apps_id, sizeof apps_id, "%s", id); return;
+    }
     if (!strcmp(op, "list")) {
         if (!sd_can_read(path)) { file_say(id, 0, "That path isn't allowed."); return; }
         size_t l; char *o = sd_list(path, &l); if (o) file_reply(id, 1, o, l); else file_say(id, 0, "No such folder."); free(o); return;
     }
+    if (!strcmp(op, "update")) { /* path is the version */
+        if (!plat_can_update()) { file_say(id, 0, "Only the HOME Menu version can update itself."); return; }
+        if (cia_title((const uint8_t *)data, dn) != OWN_TITLE) { file_say(id, 0, "That isn't a ClauDS update."); return; }
+        Card *c = card_new(C_FILE, id, d, n); if (!c) { file_say(id, 0, "Too many requests are already waiting."); return; }
+        char a[24]; human(a, sizeof a, dn); snprintf(c->op, sizeof c->op, "update"); c->path = c->buf + (path - d); c->data = c->buf + (data - d); c->dn = dn; c->title = "Update ClauDS?";
+        if (!(c->body = malloc(400))) { card_pop(); return; }
+        snprintf(c->body, 400, "Your computer has version %.20s. This console has " VERSION ".\n\nIt installs over this one, then ClauDS starts again. Your pairing is kept.\n\nSize: %s", c->path, a);
+        c->detail = c->body; doc_layout(&c->doc, c->body, DOC_UI, 372); return;
+    }
     int w = !strcmp(op, "write"), del = !strcmp(op, "delete"), rd = !strcmp(op, "read");
     if (!w && !del && !rd) { file_say(id, 0, "This version of ClauDS can't do that."); return; }
-    if (rd ? !sd_can_read(path) : !sd_can_write(path)) { file_say(id, 0, rd ? "That file is off limits." : "ClauDS only writes inside /3ds, /Themes and /Splashes on the SD card, and never to its own folder."); return; }
+    if (rd ? !sd_can_read(path) : !sd_can_write(path)) { file_say(id, 0, rd ? "That file is off limits." : "ClauDS only writes inside /3ds, /Themes and /Splashes on the SD card, and never to its own folder. Internal storage is read-only."); return; }
     Card *c = card_new(C_FILE, id, d, n); if (!c) { file_say(id, 0, "Too many requests are already waiting."); return; }
     long old = 0; int ex = sd_exists(path, &old); char a[24], b[24]; human(a, sizeof a, dn); human(b, sizeof b, old);
     snprintf(c->op, sizeof c->op, "%s", op); c->path = c->buf + (path - d); c->data = c->buf + (data - d); c->dn = dn;
-    size_t pl = strlen(path); int app = w && pl > 5 && !strcasecmp(path + pl - 5, ".3dsx");
-    c->title = rd ? "Read a file from your SD card?" : del ? "Delete a file?" : app ? (ex ? "Update an app?" : "Install a new app?") : ex ? "Replace a file?" : "Add a file?";
+    size_t pl = strlen(path); int app = w && is_app(path);
+    c->title = rd ? *path == '/' ? "Read a file from your SD card?" : "Read from internal storage?" : del ? "Delete a file?" : app ? (ex ? "Update an app?" : "Install a new app?") : ex ? "Replace a file?" : "Add a file?";
     c->body = malloc(pl + strlen(why) + 400); if (!c->body) { card_pop(); return; }
     sprintf(c->body, "%s\n\n%s%s%s%s%s", path, *why ? "Claude's reason: " : "", why, *why ? "\n\n" : "",
         rd ? "Claude will be able to see what's in it. Size: " : del ? "A backup is kept in /3ds/ClauDS/backup. Size: " : ex ? "The old version is kept in /3ds/ClauDS/backup. New size: " : "Size: ", rd || del ? b : a);
+    if (rd && *path != '/') strcat(c->body, "\n\nThis is the console's own storage. ClauDS can read it but never change it.");
     if (app) strcat(c->body, "\n\nApps can do anything on your console, so only allow ones you asked for.");
     c->detail = c->body; doc_layout(&c->doc, c->body, DOC_UI, 372);
 }
@@ -263,15 +315,15 @@ static void open_chat(const char *id) { char b[40]; snprintf(b, sizeof b, "%s", 
 void net_on_frame(char type, char *d, size_t n) {
     char *p = d, *end = d + n; app_dirty = 1;
     switch (type) {
-    case 1: net_sendf('H', 1, "1"); if (chat_id[0]) open_chat(chat_id); ask_list(); if (screen == S_CONNECT) go(chat_id[0] ? S_CHAT : S_LIST); break;
-    case 'I': snprintf(bridge_name, sizeof bridge_name, "%s", split(&p, end)); has_stt = *split(&p, end) == '1'; has_tts = *split(&p, end) == '1'; break;
+    case 1: net_sendf('H', 3, "1", BUILD, plat_can_update() ? "cia" : "3dsx"); if (chat_id[0]) open_chat(chat_id); ask_list(); if (screen == S_CONNECT) go(chat_id[0] ? S_CHAT : S_LIST); break;
+    case 'I': snprintf(bridge_name, sizeof bridge_name, "%s", split(&p, end)); has_stt = *split(&p, end) == '1'; has_tts = *split(&p, end) == '1'; nhomeproj = atoi(split(&p, end)); break;
     case 'l': {
         char *q = malloc(n + 1); if (!q) break;
         memcpy(q, d, n + 1); free(list_buf); list_buf = q; p = q; end = q + n; nitem = 0; list_loaded = 1;
-        while (p < end && nitem < 60) { Item *i = items + nitem++; i->id = split(&p, end); i->title = split(&p, end); i->sub = split(&p, end); i->preview = split(&p, end); i->running = *split(&p, end) == '1'; }
+        while (p < end && nitem < 200) { Item *i = items + nitem++; i->id = split(&p, end); i->title = split(&p, end); i->sub = split(&p, end); i->preview = split(&p, end); i->running = *split(&p, end) == '1'; }
         if (sel > nitem) sel = nitem;
         break; }
-    case 'p': { char *q = malloc(n + 1); if (!q) break; memcpy(q, d, n + 1); free(proj_buf); proj_buf = q; p = q; end = q + n; nproj = 0; while (p < end && nproj < 40) proj[nproj++] = split(&p, end); break; }
+    case 'p': { char *q = malloc(n + 1); if (!q) break; memcpy(q, d, n + 1); free(proj_buf); proj_buf = q; p = q; end = q + n; nproj = 0; proj_loaded = 1; while (p < end && nproj < 80) proj[nproj++] = split(&p, end); break; }
     case 'o': msgs_clear(); cards_drop(0); snprintf(chat_id, sizeof chat_id, "%s", split(&p, end)); snprintf(chat_title, sizeof chat_title, "%s", split(&p, end));
         chat_code = *split(&p, end) == 'c'; snprintf(chat_model, sizeof chat_model, "%s", split(&p, end)); snprintf(chat_mode, sizeof chat_mode, "%s", split(&p, end)); snprintf(chat_effort, sizeof chat_effort, "%s", split(&p, end)); photos = atoi(split(&p, end)); running = 0; sending = 0; if (screen != S_TALK && screen != S_SETTINGS && screen != S_CAMERA) go(S_CHAT); break;
     case 'h': if (n > 1) { if (*d == 't') step(d + 1); msg_add(*d, d + 1); } break;
@@ -295,7 +347,7 @@ void net_on_frame(char type, char *d, size_t n) {
     case 'u': { char *id = split(&p, end); Card *c = card_new(C_QUESTION, id, d, n); if (!c) break;
         char *e2 = c->buf + n, *r = c->buf + (p - d); c->multi = *split(&r, e2) == '1'; c->title = split(&r, e2); c->detail = split(&r, e2);
         while (r < e2 && c->nopt < 12) { c->lab[c->nopt] = split(&r, e2); c->desc[c->nopt++] = split(&r, e2); } break; }
-    case 'Q': for (int i = 0; i < ncard; i++) if (!strcmp(cards[i].id, d)) { if (!i) card_pop(); else { free(cards[i].buf); free(cards[i].body); doc_free(&cards[i].doc); memmove(cards + i, cards + i + 1, sizeof cards[0] * (--ncard - i)); } break; } break;
+    case 'Q': for (int i = 0; i < ncard; i++) if (!strcmp(cards[i].id, d) && (i || !job)) { if (!i) card_pop(); else { free(cards[i].buf); free(cards[i].body); doc_free(&cards[i].doc); memmove(cards + i, cards + i + 1, sizeof cards[0] * (--ncard - i)); } break; } break;
     case 'z': running = 0; if (n) { msg_add('e', d); if (screen == S_TALK) talk_stop(); } if (screen == S_TALK && !has_tts) tk_done = 1; break;
     case 'v': { int ok = *split(&p, end) == '1'; char *t = split(&p, end);
         if (dictating && ncard) { /* a spoken answer to a question: show it first, A sends it */
@@ -433,7 +485,8 @@ static void draw_list(void) {
         static Doc d; doc_layout(&d, i->preview, DOC_MARKDOWN, 376); gfx_clip(T, 0, 90, 400, 146); doc_draw(T, &d, i->preview, 12, 92, 376); gfx_noclip(T);
     } else {
         mark(20, 66); gfx_text(T, &font_title, 96, 74, INK, tab ? "Build something" : "What's on your mind?", -1);
-        gfx_text(T, &font_ui, 96, 110, DIM, tab ? "Claude Code, working in your own project folders." : "Chat and web search. Talk or type.", -1);
+        gfx_text(T, &font_ui, 96, 110, DIM, tab ? "Claude Code, working in your own project folders." : list_loaded && !nitem ? "Chats you start here are kept here." : "Chat and web search. Talk or type.", -1);
+        if (!tab && list_loaded && !nitem) gfx_text(T, &font_ui, 96, 130, DIM, "For claude.ai chats, tell Claude's desktop app:", -1), gfx_text(T, &font_ui_b, 96, 150, INK, "Send my recent chats to ClauDS", -1);
     }
     gfx_rrect(B, 8, 6, 304, 32, 12, SURF); gfx_rrect(B, tab ? 162 : 10, 8, 148, 28, 10, INK);
     gfx_text_center(B, &font_ui_b, 10, 13, 148, tab ? INK : BG, "Home"); gfx_text_center(B, &font_ui_b, 162, 13, 148, tab ? BG : INK, "Code");
@@ -449,11 +502,11 @@ static void draw_list(void) {
     gfx_noclip(B); gfx_text_center(B, &font_ui, 0, 219, 320, DIM, !list_loaded ? "Loading" ELL : !tab && sel > 0 ? "A open    Y delete    X switch tab    START quit" : "A open    X switch tab    START quit");
 }
 static void draw_projects(void) {
-    top_bar("New code session", bridge_name); gfx_text(T, &font_title, 12, 60, INK, "Which project?", -1);
-    static Doc d; const char *t = "These are the folders you've shared with the bridge. Claude can read the one you pick, and asks here before it changes a file or runs a command."; doc_layout(&d, t, DOC_UI, 370); doc_draw(T, &d, t, 12, 100, 370);
+    int h = !tab, n = nproj + h; top_bar(tab ? "New code session" : "New chat", bridge_name); gfx_text(T, &font_title, 12, 60, INK, "Which project?", -1);
+    static Doc d; const char *t = tab ? "These are project folders on your computer. Claude can read the one you pick, and asks here before it changes a file or runs a command." : "Claude follows the instructions of the project you pick. Files kept in the project on claude.ai aren't included."; doc_layout(&d, t, DOC_UI, 370); doc_draw(T, &d, t, 12, 100, 370);
     int vis = 5; if (sel - list_scroll >= vis) list_scroll = sel - vis + 1; if (sel < list_scroll) list_scroll = sel;
-    for (int k = list_scroll; k < nproj && k < list_scroll + vis; k++) { int y = 8 + (k - list_scroll) * ROW; if (k == sel) gfx_rrect(B, 8, y, 304, ROW - 2, 10, SURF); gfx_text_fit(B, &font_ui_b, 20, y + 10, 276, INK, proj[k]); }
-    if (!nproj) gfx_text_center(B, &font_ui, 0, 90, 320, DIM, "No projects yet. Add one on the bridge.");
+    for (int k = list_scroll; k < n && k < list_scroll + vis; k++) { int y = 8 + (k - list_scroll) * ROW; if (k == sel) gfx_rrect(B, 8, y, 304, ROW - 2, 10, SURF); gfx_text_fit(B, &font_ui_b, 20, y + 10, 276, k < h ? BLUE : INK, k < h ? "No project" : proj[k-h]); }
+    if (tab && !nproj) gfx_text_center(B, &font_ui, 0, 90, 320, DIM, proj_loaded ? "No projects yet. Restart the bridge to set them up." : "Loading" ELL);
     gfx_text_center(B, &font_ui, 0, 219, 320, DIM, "A choose    B back");
 }
 static void draw_chat(void) {
@@ -485,7 +538,7 @@ static void draw_settings(void) {
     if (set_sel < 3) { const Opt *o = OPT + set_sel; int i = opt_i(o); name = o->name; val = o->label[i]; help = o->help[i]; }
     gfx_text(T, &font_ui, 14, 46, DIM, name, -1); gfx_text_fit(T, set_sel < 4 ? &font_title : &font_serif_b, 14, 62, 372, INK, val); doc_layout(&d, help, DOC_MARKDOWN, 372); doc_draw(T, &d, help, 14, 104, 372);
     if (!set_sel && !chat_code) gfx_text(T, &font_ui, 14, 160, DIM, "Modes only matter in Code. Home can't change files.", -1);
-    gfx_text(T, &font_ui, 14, 216, DIM, "ClauDS 0.1.4, unofficial. SD card changes always ask, in every mode.", -1);
+    gfx_text(T, &font_ui, 14, 216, DIM, "ClauDS " VERSION ", unofficial. SD card changes always ask, in every mode.", -1);
     for (int k = 0; k < 5; k++) { int y = 6 + k * 41, on = k == set_sel; gfx_rrect(B, 8, y, 304, 37, 10, on ? INK : SURF); Color f = on ? BG : INK; const char *v = k < 3 ? OPT[k].label[opt_i(OPT + k)] : k == 3 ? show_steps ? "Shown" : "Summed up" : "Change" ELL;
         gfx_text(B, &font_ui_b, 20, y + 10, f, k < 3 ? OPT[k].name : k == 3 ? "Tool steps" : "Bridge address", -1); gfx_text(B, &font_ui, 296 - gfx_textw(&font_ui, v, -1), y + 11, f, v, -1); }
     gfx_text_center(B, &font_ui, 0, 219, 320, DIM, "Up / Down choose    X or A change    B done");
@@ -508,7 +561,19 @@ static void draw_talk(void) {
     else icon(B, &icon_mic, cx - icon_mic.s / 2, cy - icon_mic.s / 2, BG);
     gfx_text_center(B, &font_ui_b, 0, 180, 320, INK, L[tk]); gfx_text_center(B, &font_ui, 0, 197, 320, DIM, H[tk]); gfx_text_center(B, &font_ui, 0, 219, 320, DIM, "B back to typing");
 }
+static void draw_job(void) {
+    Card *c = cards; int up = !strcmp(c->op, "update"), w = up || !strcmp(c->op, "write"), rd = !strcmp(c->op, "read"), pc = c->dn ? (int)((uint64_t)job_done * 100 / c->dn) : 0; char a[24], b[24], s[80];
+    const char *h = !w ? rd ? "Reading the file" ELL : "Deleting the file" ELL : up ? "Updating ClauDS" ELL : is_app(c->path) ? "Installing the app" ELL : "Saving the file" ELL;
+    top_bar(h, ""); gfx_text_center(T, &font_title, 0, 84, 400, INK, h); const char *n = strrchr(c->path, '/'); n = n ? n + 1 : c->path; int nw = gfx_textw(&font_mono, n, -1); gfx_text_fit(T, &font_mono, nw < 360 ? 200 - nw / 2 : 20, 116, 360, DIM, n);
+    if (w) {
+        human(a, sizeof a, job_done); human(b, sizeof b, c->dn); snprintf(s, sizeof s, "%s of %s", a, b);
+        gfx_rrect(T, 50, 146, 300, 14, 7, SURF); if (pc > 4) gfx_rrect(T, 50, 146, 3 * pc, 14, 7, BLUE); gfx_text_center(T, &font_ui, 0, 168, 400, DIM, s);
+        snprintf(s, sizeof s, "%d%%", pc); gfx_text_center(B, &font_title, 0, 76, 320, INK, s);
+    }
+    gfx_text_center(B, &font_ui_b, 0, 112, 320, INK, up ? "Installing the new version" : w ? "Writing to the SD card" : "Just a moment"); gfx_text_center(B, &font_ui, 0, 136, 320, DIM, "Don't turn off the console or take the card out.");
+}
 static void draw_card(void) {
+    if (job) { draw_job(); return; }
     Card *c = cards; gfx_rect(T, 0, 0, 400, 240, BG); gfx_rect(B, 0, 0, 320, 240, BG); char more[24] = ""; if (ncard > 1) snprintf(more, sizeof more, "%d more waiting", ncard - 1);
     if (c->kind != C_QUESTION) {
         top_bar(c->title, more); int max = c->doc.h + 12 - 216; if (max < 0) max = 0; if (card_scroll > max) card_scroll = max;
@@ -648,9 +713,10 @@ static void input(const Input *in) {
         if (nt != tab) { tab = nt; sel = list_scroll = nitem = list_loaded = 0; ask_list(); app_dirty = 1; break; }
         list_nav(in, nitem + 1); int k = touch_row(in, 46, nitem + 1); if (k >= 0) sel = k; if (in->down & K_A) k = sel; if (k < 0) break;
         app_dirty = 1; if (net_state != NET_READY) { toast("Reconnecting" ELL); break; }
-        if (k > 0) open_chat(items[k-1].id); else if (tab) { net_send('P', "", 0); sel = list_scroll = 0; go(S_PROJECTS); } else net_sendf('N', 2, "home", ""); break; }
+        if (k > 0) open_chat(items[k-1].id); else if (tab || nhomeproj) { net_sendf('P', 1, tab ? "code" : "home"); sel = list_scroll = nproj = proj_loaded = 0; go(S_PROJECTS); } else net_sendf('N', 2, "home", ""); break; }
     case S_PROJECTS: {
-        list_nav(in, nproj); int k = touch_row(in, 8, nproj); if (in->down & K_A) k = sel; if (k >= 0 && k < nproj) { net_sendf('N', 2, "code", proj[k]); sel = 0; } if (in->down & K_B) { sel = list_scroll = 0; go(S_LIST); } break; }
+        int h = !tab, n = nproj + h; list_nav(in, n); int k = touch_row(in, 8, n); if (in->down & K_A) k = sel; /* in Home, the first row is a chat outside any project */
+        if (k >= 0 && k < n && proj_loaded) { if (net_state != NET_READY) toast("Not connected yet"); else { net_sendf('N', 2, tab ? "code" : "home", k < h ? "" : proj[k-h]); sel = 0; } } if (in->down & K_B) { sel = list_scroll = 0; go(S_LIST); } break; }
     case S_CHAT: {
         chat_scroll(in);
         int yb = pressed_y(in, 8, 140, 148, 44);
@@ -681,8 +747,9 @@ static void input(const Input *in) {
 }
 void app_init(void) { load_config(); if (!have_key) app_dirty = 1; }
 int app_frame(const Input *in, uint32_t now) {
-    now_ms = now; int was = net_state; net_tick(now);
-    if (was == NET_READY && net_state == NET_OFF) { cards_drop(1); sending = 0; if (dictating) { plat_mic_stop(); dictating = 0; } if (screen == S_TALK) talk_stop(); app_dirty = 1; fails = 0; retry_at = now + 500; }
+    now_ms = now; if (quit_at && now >= quit_at && !ncard) return 0; /* after an update */
+    int was = net_state; net_tick(now);
+    if (was == NET_READY && net_state == NET_OFF) { cards_drop(1); apps_end(); sending = 0; if (dictating) { plat_mic_stop(); dictating = 0; } if (screen == S_TALK) talk_stop(); app_dirty = 1; fails = 0; retry_at = now + 500; }
     if (net_state == NET_OFF && was != NET_OFF && was != NET_READY && have_key) { fails++; host_i = nhost ? (host_i + 1) % nhost : 0; retry_at = now + (fails < nhost ? 100 : 4000); app_dirty = 1; }
     if (net_state == NET_PAIRED) { /* keep the key, then connect with it */
         have_key = net_set_key(net_pair_key); char a[80]; snprintf(a, sizeof a, "%.60s:%d", pair_host, pair_port); int k = 0; while (k < nhost && strcmp(hosts[k], a)) k++;
@@ -694,7 +761,8 @@ int app_frame(const Input *in, uint32_t now) {
     if (net_state == NET_OFF && !displaced && have_key && nhost && now >= retry_at && plat_wifi()) { retry_at = now + 4000; try_connect(); }
     if (in->down & K_START && (screen == S_CONNECT || screen == S_LIST) && !ncard) return 0;
     if (ncard && dictating == 1 && cards[0].kind != C_QUESTION) { plat_mic_stop(); free(rec); rec = NULL; dictating = 0; }
-    if (ncard) input_card(in); else if (now_ms - card_t > 450 || (in->held && !in->down)) input(in); /* a press meant for a card that just closed must not land on the chat */
+    if (apps_buf) apps_tick();
+    if (job) job_tick(); else if (ncard) input_card(in); else if (now_ms - card_t > 450 || (in->held && !in->down)) input(in); /* a press meant for a card that just closed must not land on the chat */
     if (screen == S_TALK) talk_tick();
     if (!batt_t || now - batt_t > 15000) { int c, b = plat_battery(&c); if (b != batt || c != batt_ch) app_dirty = 1; batt = b; batt_ch = c; batt_t = now ? now : 1; }
     static uint32_t anim; int live = running || sending || (screen == S_TALK && tk > TK_LISTEN);

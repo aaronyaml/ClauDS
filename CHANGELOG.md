@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.9
+
+- Claude's desktop app can send your claude.ai chats to the Home tab: tell it "Send my recent chats to ClauDS".
+
+## 0.1.8
+
+- The console updates over Wi-Fi: when the bridge comes with a newer version, ClauDS offers it, installs it and starts again. No SD card needed.
+- Installed apps show their names, not only their codes.
+- An empty Home tab says what goes in it.
+
+## 0.1.7
+
+- Installing an app or saving a file shows how far it is, instead of looking frozen.
+- Claude can see which apps are installed, so it won't suggest one you already have.
+- Claude can read the console's internal storage, but never write to it. Each file read asks first.
+- The bridge notices a claude.ai export while it's running: type `i` to bring it in. It also handles exports that come as several files, and says what to do if only a `manifest.json` arrived.
+
+## 0.1.6
+
+- Claude's voice is much louder. It was playing at half volume by mistake.
+- After the first import, new claude.ai exports come in by themselves.
+
+## 0.1.5
+
+- All your Claude Code projects show up in the Code tab, not only ones you added by hand.
+- claude.ai projects can be imported as well as chats, and new Home chats can go in one.
+- The bridge finds a claude.ai export in Downloads and offers to bring it in.
+- The lists hold up to 200 Home chats and 100 other Code sessions.
+- Importing again doesn't bring back chats you deleted.
+
 ## 0.1.4
 
 - Delete chats in the Home tab: select one and press Y.

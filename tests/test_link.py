@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(R, "bridge"))
 import clauds_bridge as b
 
 with open(os.path.join(T, "stub.c"), "w") as f:
-    f.write('#include "plat.h"\nconst char *plat_sd = "%s/sd";\nuint32_t plat_ms(void) { static uint32_t n; return ++n; }\n' % T)
+    f.write('#include "plat.h"\nconst char *plat_sd = "%s/sd";\nuint32_t plat_ms(void) { static uint32_t n; return ++n; }\nconst char *plat_internal(int twl) { return twl ? 0 : "%s/nand"; }\n' % (T, T))
 S = os.path.join(R, "3ds", "source")
 subprocess.check_call(["gcc", "-shared", "-fPIC", "-O1", "-std=gnu11", "-I" + S, S + "/crypto.c", S + "/sdcard.c", T + "/stub.c", "-o", T + "/lib.so"])
 c = ctypes.CDLL(T + "/lib.so")
@@ -63,6 +63,27 @@ c.sd_write.argtypes, c.sd_delete.argtypes = [ctypes.c_char_p, ctypes.c_char_p, c
 os.makedirs(T + "/sd")
 ok(c.sd_write(b"/3ds/A/f.txt", b"one", 3) is None and c.sd_write(b"/3ds/A/f.txt", b"two", 3) is None, "write twice")
 ok(open(T + "/sd/3ds/A/f.txt").read() == "two", "new contents")
+os.makedirs(T + "/nand/private"), os.makedirs(T + "/nand/rw/sys")
+for f in ("rw/sys/log.txt", "private/movable.sed"):
+    with open(T + "/nand/" + f, "w") as h:
+        h.write("inside")
+c.sd_read.restype, c.sd_read.argtypes = ctypes.c_void_p, [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t]
+size = ctypes.c_size_t()
+ok(c.sd_can_read(b"nand:/rw/sys/log.txt") and c.sd_can_read(b"nand:/") and ctypes.string_at(c.sd_read(b"nand:/rw/sys/log.txt", ctypes.byref(size), 100), 6) == b"inside", "internal storage can be read")
+ok(not c.sd_read(b"twl:/x", ctypes.byref(size), 100), "internal storage that won't open is just missing")
+for p in (b"nand:/private/movable.sed", b"NAND:/private/MOVABLE.SED", b"nand:/rw/sys/SecureInfo_A", b"nand:/data/ab/sysdata/00010038/00000000", b"nand:/../sd/x", b"nand:x", b"sdmc:/3ds/ClauDS/config.txt"):
+    ok(not c.sd_can_read(p), "should refuse reading " + repr(p))
+for p in (b"nand:/rw/sys/log.txt", b"nand:/new.txt", b"NAND:/3ds/x", b"nand:/3ds/x", b"twl:/3ds/x", b"/nand:/3ds/x", b"/3ds/nand:/x"):
+    ok(not c.sd_can_write(p) and c.sd_write(p, b"x", 1) is not None and c.sd_delete(p) is not None, "internal storage is never written: " + repr(p))
+ok(sorted(os.path.join(d, f)[len(T):] for d, _, fs in os.walk(T + "/nand") for f in fs) == ["/nand/private/movable.sed", "/nand/rw/sys/log.txt"] and open(T + "/nand/rw/sys/log.txt").read() == "inside", "and is unchanged")
+c.sd_write_start.restype, c.sd_write_start.argtypes = ctypes.c_char_p, [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+c.sd_write_step.argtypes = [ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_char_p)]
+big, done, err, seen = os.urandom(100000), ctypes.c_size_t(), ctypes.c_char_p(), []
+ok(c.sd_write_start(b"/3ds/A/big.3dsx", big, len(big)) is None and c.sd_write_start(b"/3ds/A/x", b"x", 1) is not None, "one slow write at a time")
+while not c.sd_write_step(32768, ctypes.byref(done), ctypes.byref(err)):
+    seen.append(done.value)
+    ok(not os.path.exists(T + "/sd/3ds/A/big.3dsx"), "a half-written file never has the real name")
+ok(seen == [32768, 65536, 98304] and err.value is None and open(T + "/sd/3ds/A/big.3dsx", "rb").read() == big, "written in slices, with progress")
 ok(c.sd_delete(b"/3ds/A/f.txt") is None and not os.path.exists(T + "/sd/3ds/A/f.txt"), "delete")
 ok(sorted(open(os.path.join(T, "sd/3ds/ClauDS/backup", f)).read() for f in os.listdir(T + "/sd/3ds/ClauDS/backup")) == ["one", "two"], "backups of both versions")
 
@@ -184,4 +205,115 @@ async def deleting():
     ok(a.id not in b.Bridge(b.Config()).chats, "it stays gone after a restart")
 
 asyncio.run(deleting())
+
+
+def desktop():
+    import json
+    d = T + "/Claude"
+    os.makedirs(d)
+    os.environ["CLAUDS_DESKTOP"] = d
+    f = d + "/claude_desktop_config.json"
+    before = {"mcpServers": {"Other": {"command": "x"}}, "preferences": {"a": 1}}
+    json.dump(before, open(f, "w"))
+    ok(b.connect_desktop() and not b.connect_desktop(), "the connector is added once")
+    now = json.load(open(f))
+    ok(now["mcpServers"]["Other"] == {"command": "x"} and now["preferences"] == {"a": 1}, "other settings are left alone")
+    s = now["mcpServers"]["clauds"]
+    u = "https://claude.ai/chat/12345678-1234-1234-1234-123456789abc"
+    chat = lambda **k: {"title": "Sent over", "chat_url": u, "messages": [{"role": "user", "text": "Hi"}, {"role": "assistant", "text": "Hello"}], **k}
+    calls = [("initialize", {}), ("tools/list", {})] + [("tools/call", {"name": n, "arguments": a}) for n, a in (
+        ("save_chat", chat(partial=True)), ("save_chat", chat()), ("save_chat", chat(append=True, messages=[{"role": "user", "text": "More"}])), ("save_chat", {"title": "x", "messages": []}), ("list_saved_chats", {}))]
+    out = subprocess.run([s["command"], *s["args"]], input="".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) + "\n" for i, (m, p) in enumerate(calls)), capture_output=True, text=True, env={**os.environ, **s["env"]}).stdout
+    r = [json.loads(x)["result"] for x in out.splitlines()]
+    ok("instructions" in r[0] and [t["name"] for t in r[1]["tools"]] == ["list_saved_chats", "save_chat"], "the desktop app can start it")
+    ok([x["isError"] for x in r[2:]] == [False, False, False, True, False] and "Sent over" in r[6]["content"][0]["text"], "chats are saved and listed")
+    br = b.Bridge(b.Config())
+    c = br.chats[b.short_id("12345678-1234-1234-1234-123456789abc")]
+    ok(c.kind == "home" and c.msgs == [["u", "Hi"], ["a", "Hello"], ["u", "More"]], "the same chat is updated, not copied")
+    asyncio.run(br.delete(c))
+    ok(not b.save_chat(chat())[0], "a chat deleted on the console stays deleted")
+    ok(b.connect_desktop(False) and json.load(open(f)) == before, "disconnecting puts the settings back")
+    open(f, "w").write("{broken")
+    try:
+        b.connect_desktop()
+        ok(False, "a broken settings file is refused")
+    except ValueError:
+        ok(open(f).read() == "{broken", "a broken settings file is left alone")
+desktop()
+
+
+def updating():
+    import re
+    src, rsf = open(S + "/app.c").read(), open(os.path.join(R, "3ds", "app.rsf")).read()
+    ok(re.search(r'#define BUILD "(\d+)"', src)[1] == re.search(r"RemasterVersion: (\d+)", rsf)[1] and re.search(r'#define VERSION "(.+?)"', src)[1] == b.VERSION, "version numbers agree everywhere")
+    ok(b.cia_build(b"") == 0 and b.cia_build(os.urandom(20000)) == 0, "junk isn't an update")
+updating()
+
+
+def importing():
+    import json, zipfile
+    msg = lambda who, t: {"sender": who, "text": t, "content": [{"type": "text", "text": t}]}
+    chat = lambda u, name, **k: {"uuid": u, "name": name, "updated_at": "2026-12-20T10:00:00.000Z", "chat_messages": [msg("human", "Hi"), msg("assistant", "Hello")], **k}
+    def pack(name, **files):
+        with zipfile.ZipFile(T + "/" + name, "w") as z:
+            for f, d in files.items():
+                z.writestr(f.replace("__", "/") + ".json", json.dumps(d))
+        return T + "/" + name
+    a = pack("data-1.zip", conversations=[chat("u1", "Plain"), chat("u2", "In project", project={"uuid": "p1", "name": "Trip"})], users=[{}])
+    z = pack("data-2.zip", projects__p1={"uuid": "p1", "name": "Trip", "prompt_template": "Be brief", "docs": []}, projects__p2={"uuid": "p2", "name": "Trip"}, projects__p3={"uuid": "p3", "name": "Demo", "is_starter_project": True})
+    ok(b.is_export(a) and b.is_export(z) and not b.is_export(pack("holiday.zip", photo={})), "an export is recognised, other zips aren't")
+    ok(b.import_export(a, z) == (2, 2) and sorted(b.home_projects()) == ["Trip", "Trip (2)"], "chats and projects come in from separate files")
+    br = b.Bridge(b.Config())
+    c = {c.title: c for c in br.chats.values()}
+    ok(c["In project"].project == "Trip" and c["Plain"].project == "" and c["Plain"].kind == "home", "chats stay with their project")
+    ok("Be brief" in br.about_project("Trip") and br.about_project("nope") == "", "Claude is given the project's instructions")
+    asyncio.run(br.delete(c["Plain"]))
+    ok(b.import_export(z, a) == (1, 2) and sorted(b.home_projects()) == ["Trip", "Trip (2)"], "importing again adds no copies and doesn't bring back deleted chats")
+
+    home, os.environ["HOME"] = os.environ.get("HOME", ""), T + "/user"  # the current layout: a file for each kind, saved one at a time
+    dl = T + "/user/Downloads"
+    os.makedirs(dl + "/conversations-000")
+    with open(dl + "/manifest.json", "w") as f:
+        json.dump({"created_at": "2026-12-29T10:00:00Z", "data_files": [{"filename": "conversations-000.zip", "export_url": "https://claude.ai/export/x/download/1"}]}, f)
+    with open(dl + "/conversations-000/conversations.json", "w") as f:
+        json.dump([chat("u9", "Split", project={"uuid": "p9", "name": "Later"})], f)
+    os.utime(dl + "/conversations-000", (1, 1))
+    pack("user/Downloads/holiday.zip", projects={})
+    cfg = b.Config()
+    first = b.new_exports(cfg)
+    ok(b.export_links() == [dl + "/manifest.json"] and [p for _, p in first] == [dl + "/conversations-000"], "a manifest and an unzipped folder with an old date are found")
+    b.import_export(first[0][1])
+    cfg.d["last_import"] = first[0][0]
+    time.sleep(.05)
+    pack("user/Downloads/projects-000.zip", projects={"uuid": "p9", "name": "Later", "prompt_template": "Be kind"})
+    later = b.new_exports(cfg)
+    ok([os.path.basename(p) for _, p in later] == ["projects-000.zip"], "a projects file that comes later is found")
+    b.import_export(later[0][1])
+    br2 = b.Bridge(b.Config())
+    ok([c.project for c in br2.chats.values() if c.title == "Split"] == ["Later"] and "Be kind" in br2.about_project("Later"), "and its chats are in that project")
+    os.environ["HOME"] = home
+
+    os.makedirs(T + "/code/app"), os.makedirs(T + "/code/other")
+    import tempfile
+    tempfile.tempdir = T + "/nowhere"  # the test folder itself is temporary, which would hide everything
+    with open(T + "/cc/.claude.json", "w") as f:
+        json.dump({"projects": {T + "/code/app": {"hasTrustDialogAccepted": True}, T + "/code/other": {}, T + "/gone": {"hasTrustDialogAccepted": True}, os.path.expanduser("~"): {"hasTrustDialogAccepted": True}}}, f)
+    ok("app" not in br.projects(), "projects stay hidden until sync is on")
+    with br.cfg.change() as d:
+        d["sync"] = True
+    ok([p for p in br.projects() if p in ("app", "other", "gone")] == ["app"] and os.path.realpath(os.path.expanduser("~")) not in br.projects().values(), "then trusted ones show, but never the home folder")
+
+importing()
+
+
+def speech():
+    import array, math
+    tone = lambda amp, n: array.array("h", (int(amp * math.sin(i / 4)) for i in range(n)))
+    rms = lambda a: math.sqrt(sum(v * v for v in a) / len(a))
+    quiet = tone(1500, 8000) + array.array("h", bytes(3200)) + tone(6000, 8000)
+    out = b.louder(quiet)
+    ok(len(out) == len(quiet) and rms(out) > 2 * rms(quiet) and max(map(abs, out)) <= 32000, "speech is made louder without clipping")
+    ok(not any(b.louder(array.array("h", bytes(4000)))) and len(b.louder(array.array("h"))) == 0, "silence stays silent")
+
+speech()
 print("All %d checks passed." % n)

@@ -66,6 +66,7 @@ void plat_play(const int16_t *p, int n) {
     plat_play_stop(); if (!have_snd || n < 32 || !(snd = linearMemAlign(n * 2, 0x20))) return;
     memcpy(snd, p, n * 2); GSPGPU_FlushDataCache(snd, n * 2);
     if (R_FAILED(csndPlaySound(CHN, SOUND_ONE_SHOT | SOUND_FORMAT_16BIT, SPK_RATE, 1.0f, 0.0f, snd, NULL, n * 2))) { linearFree(snd); snd = NULL; return; }
+    u32 full = CSND_VOL(1.0f, -1.0f) | CSND_VOL(1.0f, 1.0f); CSND_SetVol(CHN, full, full); csndExecCmds(true); /* libctru's centre pan is only half volume on each side */
     snd_end = plat_ms() + (uint32_t)((uint64_t)n * 1000 / SPK_RATE) + 40;
 }
 int plat_playing(void) { if (!snd) return 0; if ((int32_t)(plat_ms() - snd_end) < 0) return 1; plat_play_stop(); return 0; }
@@ -154,6 +155,62 @@ int plat_cam_shoot(uint16_t *px) {
     return good > 0;
 }
 void plat_cam_stop(void) { if (!have_cam) return; cam_halt(); camExit(); have_cam = 0; for (int i = 0; i < 2; i++) { free(cam_buf[i]); cam_buf[i] = NULL; } }
+
+/* ---- internal storage and installed titles: looking only. Nothing here opens a file for writing or calls an AM function that changes anything. ---- */
+const char *plat_internal(int twl) {
+    static int ok[2]; static const char *const N[] = {"nand", "twln"}, *const R[] = {"nand:", "twln:"};
+    if (!ok[twl]) ok[twl] = R_SUCCEEDED(archiveMount(twl ? ARCHIVE_NAND_TWL_FS : ARCHIVE_NAND_CTR_FS, fsMakePath(PATH_EMPTY, ""), N[twl]));
+    return ok[twl] ? R[twl] : NULL;
+}
+static u64 *app_ids; static u32 app_n[2], app_i;
+int plat_apps_start(void) {
+    free(app_ids); app_ids = NULL; app_i = app_n[0] = app_n[1] = 0; if (R_FAILED(amInit())) return 0;
+    u32 want[2] = {0}; AM_GetTitleCount(MEDIATYPE_SD, &want[0]); AM_GetTitleCount(MEDIATYPE_NAND, &want[1]);
+    if (want[0] + want[1] && (app_ids = malloc((want[0] + want[1]) * sizeof *app_ids))) {
+        if (R_FAILED(AM_GetTitleList(&app_n[0], MEDIATYPE_SD, want[0], app_ids))) app_n[0] = 0;
+        if (R_FAILED(AM_GetTitleList(&app_n[1], MEDIATYPE_NAND, want[1], app_ids + app_n[0]))) app_n[1] = 0;
+    }
+    if (app_n[0] + app_n[1]) return 1;
+    amExit(); return 0;
+}
+static void smdh_text(char *o, size_t cap, const u16 *in, int max) {
+    u16 t[129]; memcpy(t, in, max * 2); t[max] = 0; ssize_t n = utf16_to_utf8((u8 *)o, t, cap - 1); o[n > 0 && n < (ssize_t)cap ? n : 0] = 0;
+    for (char *c = o; *c; c++) if ((unsigned char)*c < 32) *c = ' '; /* names can have line breaks */
+}
+int plat_apps_next(char *line, size_t cap) {
+    line[0] = 0; if (app_i >= app_n[0] + app_n[1]) { free(app_ids); app_ids = NULL; amExit(); return 0; }
+    int sd = app_i < app_n[0]; FS_MediaType m = sd ? MEDIATYPE_SD : MEDIATYPE_NAND; u64 id = app_ids[app_i++]; u32 hi = id >> 32;
+    int dsi = (hi >> 16) == 0x0004 && (hi & 0x8000); if (hi != 0x00040000 && hi != 0x00040010 && !dsi) return 1; /* updates, extra content and system parts aren't apps */
+    char name[260] = "", by[200] = "", code[17] = ""; AM_TitleInfo ti = {0}; AM_GetTitleInfo(m, 1, &id, &ti); AM_GetTitleProductCode(m, id, code); code[16] = 0;
+    if (!dsi) { /* the name is in the title's icon file */
+        u32 a[4] = {(u32)id, hi, m, 0}; static const u32 f[5] = {0, 0, 2, 0x6E6F6369, 0}; Handle h; u32 got = 0; static u8 icon[0x36C0]; static u16 t[256];
+        FS_Path ap = {PATH_BINARY, sizeof a, a}, fp = {PATH_BINARY, sizeof f, f};
+        Result r = FSUSER_OpenFileDirectly(&h, ARCHIVE_SAVEDATA_AND_CONTENT, ap, fp, FS_OPEN_READ, 0);
+        if (R_SUCCEEDED(r)) { r = FSFILE_Read(h, &got, 0, icon, sizeof icon); FSFILE_Close(h); } /* all of it from the start: the system checks its hash, and refuses part of it */
+        if (R_SUCCEEDED(r) && got == sizeof icon && !memcmp(icon, "SMDH", 4)) {
+            static const u8 L[] = {1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}; /* English if there is one, then any language */
+            for (unsigned i = 0; i < sizeof L && !name[0]; i++) { memcpy(t, icon + 8 + L[i] * 0x200, 0x200); smdh_text(name, sizeof name, t, 64); smdh_text(by, sizeof by, t + 192, 64); }
+        } else snprintf(name, sizeof name, "(name unreadable, error %08lX, %lu bytes)", (unsigned long)r, (unsigned long)got);
+    }
+    snprintf(line, cap, "%s\t%s\t%016llX\t%s\tv%u\t%s\n", name[0] ? name : "(no name)", by, (unsigned long long)id, code, ti.version, sd ? "SD" : dsi ? "internal, DSi" : "internal, system"); return 1;
+}
+
+/* ---- updating this app over the link ---- */
+static Handle up_h; static const u8 *up_d; static size_t up_n, up_done;
+int plat_can_update(void) { return !envIsHomebrew(); }
+const char *plat_update_start(const void *d, size_t n) {
+    static char m[64]; if (R_FAILED(amInit())) return "The console wouldn't start the update";
+    Result r = AM_StartCiaInstall(MEDIATYPE_SD, &up_h); if (R_FAILED(r)) { amExit(); snprintf(m, sizeof m, "The update couldn't start (%08lX)", (unsigned long)r); return m; }
+    up_d = d; up_n = n; up_done = 0; aptSetHomeAllowed(false); return NULL;
+}
+int plat_update_step(size_t *done, const char **err) {
+    static char m[64]; static u8 b[0x8000]; u32 k = up_n - up_done < sizeof b ? up_n - up_done : sizeof b, w = 0; *err = NULL; memcpy(b, up_d + up_done, k);
+    Result r = FSFILE_Write(up_h, &w, up_done, b, k, FS_WRITE_FLUSH); up_done += w; *done = up_done;
+    if (R_SUCCEEDED(r) && w == k && up_done < up_n) return 0;
+    if (R_FAILED(r) || w != k) AM_CancelCIAInstall(up_h); else r = AM_FinishCiaInstall(up_h); /* the old version stays until this succeeds */
+    if (R_FAILED(r) || w != k) { snprintf(m, sizeof m, "The update didn't install (%08lX)", (unsigned long)r); *err = m; } else aptSetChainloaderToSelf();
+    amExit(); aptSetHomeAllowed(true); return 1;
+}
 
 /* ---- screens ---- */
 static void show(gfxScreen_t s, const Canvas *c) { /* the panels are mounted sideways: columns, bottom to top, BGR */

@@ -28,11 +28,7 @@ if [ ! -f "$ENV/.ready" ]; then
   "${PIP[@]}" pillow || echo "Pictures and photos will be off: Pillow didn't install."
   "${PIP[@]}" faster-whisper || echo "Voice input will be off: faster-whisper didn't install."
   touch "$ENV/.ready"
-  read -r -p "Show your other Claude Code sessions from this Mac on the console too? [y/N] " a
-  case "$a" in y|Y|yes) "$ENV/bin/python" clauds_bridge.py sync on;; esac
-  read -r -p "Drag a project folder here to share it with the Code tab, or just press Enter to skip: " d
-  d="${d%"${d##*[! ]}"}"; d="${d//\\/}"; d="${d#\'}"; d="${d%\'}"
-  [ -n "$d" ] && "$ENV/bin/python" clauds_bridge.py add "$d"
 fi
+"$ENV/bin/python" clauds_bridge.py setup
 # caffeinate keeps the Mac awake for as long as the bridge runs
 exec caffeinate -is "$ENV/bin/python" clauds_bridge.py

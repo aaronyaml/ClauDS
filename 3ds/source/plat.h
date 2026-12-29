@@ -34,6 +34,16 @@ void plat_cam_stats(int *frames, int *restarts); /* since the camera was started
 int  plat_job(void (*fn)(void));  /* 1 if it started */
 int  plat_job_busy(void);
 void plat_job_wait(void);
+/* Internal storage, only ever opened for reading. Gives the prefix of its root, or NULL if it can't be opened. */
+const char *plat_internal(int twl); /* 0: 3DS side, 1: DSi side */
+/* Lists installed titles one at a time, because each takes a moment. next returns 0 at the end, or 1 with a line (empty to skip). */
+int  plat_apps_start(void);
+int  plat_apps_next(char *line, size_t cap);
+/* Installs a new version of this app over itself, a slice at a time like sd_write. The caller has checked it is this app.
+   Afterwards the new version starts by itself once app_frame returns 0. */
+int  plat_can_update(void); /* 0 in the Homebrew Launcher version, which isn't an installed title */
+const char *plat_update_start(const void *d, size_t n);
+int  plat_update_step(size_t *done, const char **err);
 extern const char *plat_sd; /* prefix of the SD card root, without a trailing slash */
 void app_init(void);
 int  app_frame(const Input *in, uint32_t now); /* returns 0 to quit */

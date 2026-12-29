@@ -1,5 +1,6 @@
 # Permissions for the HOME Menu version of ClauDS. Only what the app uses:
-# SD card access, and no access of any kind to internal memory (NAND).
+# the SD card, reading internal storage (NAND), and listing installed titles. The flags that allow
+# writing to NAND are left out, and the code only ever opens it for reading (see full_read in sdcard.c).
 BasicInfo:
   Title                   : ClauDS
   ProductCode             : CTR-P-CLDS
@@ -21,6 +22,8 @@ AccessControlInfo:
   UseExtSaveData          : false
   FileSystemAccess:
    - DirectSdmc
+   - CategorySystemApplication # other titles' names and icons
+   - CtrNandRo
   MemoryType              : Application
   SystemMode              : 64MB
   IdealProcessor          : 0
@@ -114,6 +117,7 @@ AccessControlInfo:
   ServiceAccessControl:
    - APT:U
    - ac:u
+   - am:u # which titles are installed, and updating ClauDS itself. No other title is ever installed or removed
    - cam:u
    - cfg:u
    - csnd:SND
@@ -129,10 +133,11 @@ AccessControlInfo:
    - soc:U
 SystemControlInfo:
   SaveDataSize: 0KB
-  RemasterVersion: 4
+  RemasterVersion: 9
   StackSize: 0x40000
   Dependency:
     ac: 0x0004013000002402
+    am: 0x0004013000001502
     camera: 0x0004013000001602
     cfg: 0x0004013000001702
     codec: 0x0004013000001802

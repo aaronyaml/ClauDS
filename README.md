@@ -18,8 +18,8 @@ How it fits together:
 
 ## What it does
 
-- **Home:** chat with web search.
-- **Code:** Claude Code in your own project folders. Start sessions, or pick up ones already on your computer and watch them update live.
+- **Home:** chat with web search. Bring over your claude.ai chats and projects from a data export.
+- **Code:** Claude Code in your own project folders, found automatically. Start sessions, or pick up ones already on your computer and watch them update live.
 - **Talk mode:** speak, pause, and hear the answer. Then it listens again.
 - **Permissions on the console:** see exactly what will run or change, then A to allow or B to refuse.
 - **Questions:** Claude's choices become buttons. You can also type or speak your own answer.
@@ -42,7 +42,17 @@ Get `ClauDS.cia` from the [latest release](https://github.com/aaronyaml/ClauDS/r
 
 No working camera? Put both on the same Wi-Fi and choose **Compare a code**: check that both show the same six digits and say yes on each. To pair another console later, type `p` in the bridge window.
 
-Share a project with `python3 bridge/clauds_bridge.py add ~/code/my-project`. Run it with `--help` for the rest: showing other sessions, importing claude.ai chats, unpairing.
+**Updates:** update this folder on your computer and restart the bridge. If its `bridge/ClauDS.cia` is newer than the app on your console, the console offers to install it over Wi-Fi. (HOME Menu version only, from 0.1.8.)
+
+**Code projects and sessions:** the first time it starts, the bridge asks whether to show everything you've used Claude Code for on this computer. If you'd rather pick, say no and share folders one at a time with `python3 bridge/clauds_bridge.py add ~/code/my-project`.
+
+**claude.ai chats:** when the bridge first starts, say yes to the desktop app connector, then quit and reopen Claude's desktop app. In any chat there, say **"Send my recent chats to ClauDS"**. Claude finds them and puts them in the Home tab while the bridge runs. Run it again whenever you want newer ones. Claude can often see only parts of older chats, and those are marked. Turn it off with `python3 bridge/clauds_bridge.py desktop off`.
+
+**Everything, word for word (optional):** use a data export instead. On claude.ai, open **Settings > Privacy > Export data**. Save the download from the email to your Downloads folder. The bridge finds it: type `i` and press Enter in its window to bring it in. An export can come as several files, so save them all. If you only get a small `manifest.json`, open the links inside it one at a time in the browser where you're signed in to claude.ai. Links may work only once and expire after 24 hours. After that, later exports come in by themselves within a minute of landing in Downloads, with no copies.
+
+**Carrying on one claude.ai chat live:** in the Claude desktop app, right-click the chat and choose **Move to Claude Code**, if your account has that option yet. It becomes a Code session on your computer, which ClauDS shows and follows live.
+
+The Mac script asks these for you. Elsewhere, run `python3 bridge/clauds_bridge.py setup`. For everything else, use `--help`.
 
 Away from home, or with your computer off? See [docs/ANYWHERE.md](docs/ANYWHERE.md).
 
@@ -71,7 +81,8 @@ Commands and file reads are summed up in one line, like "Read a file, ran 5 comm
 - The pairing QR code works once and expires after three minutes. Anyone who scans it before you do gets in, so don't show it on a stream. The six-digit method uses X25519. Each console has its own key, and you can revoke it.
 - Everything on the link is encrypted and authenticated. Details are in [docs/PROTOCOL.md](docs/PROTOCOL.md). It hasn't had an independent audit.
 - New sessions always start in **Ask first**. There is no "skip all permissions" mode. Rules already in your Claude Code settings still apply, so anything you've pre-approved there won't ask.
-- SD card changes are confirmed by the console itself, in every mode. Writes are limited to `/3ds`, `/Themes` and `/Splashes`, and replaced or deleted files are kept in `/3ds/ClauDS/backup`. Firmware, Luma and boot files are out of reach, and the HOME Menu version has no permission to touch internal memory at all (see `3ds/app.rsf`).
+- The console can update ClauDS over the link, after you allow it there. It refuses to install anything that isn't ClauDS.
+- SD card changes are confirmed by the console itself, in every mode. Writes are limited to `/3ds`, `/Themes` and `/Splashes`, and replaced or deleted files are kept in `/3ds/ClauDS/backup`. Firmware, Luma and boot files can't be changed. Internal storage can be read, never written: each file read asks first, and the files that identify your console or accounts are off limits. Listing folders and installed apps doesn't ask.
 - Losing the console or its SD card means losing its key. Run `devices`, then `forget <number>`.
 - Everyone runs their own bridge with their own Claude sign-in. Don't host one for other people.
 
@@ -86,7 +97,7 @@ Found a security problem? Please follow [SECURITY.md](SECURITY.md) instead of op
 
 ## Limits
 
-- Live claude.ai chats can't be shown, because there's no official way to read them. `import` brings in a snapshot from claude.ai's data export.
+- claude.ai chats and projects are a snapshot, not live, because Anthropic offers no way for other apps to read them, and using your claude.ai login to get round that would break its terms. Personal exports leave out the files you've put in a project, so only its instructions come over.
 - Cloud sessions in the Claude app aren't shown, for the same reason.
 - Session syncing reads Claude Code's own transcript files, whose format can change between versions.
 

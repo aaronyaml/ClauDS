@@ -12,7 +12,7 @@ For code:
 Some things stay as they are:
 
 - **The console always asks** before anything is written to, installed on or deleted from the SD card. Claude's side must never be able to skip that.
-- **SD card only.** No firmware, internal memory or Luma files.
+- **Only the SD card is ever written.** No firmware or Luma files. Internal storage is read-only.
 - **No mode that skips every permission.**
 - **Everyone uses their own Claude sign-in.** No sharing one plan between people.
 - **Keep it light.** The app has little memory to work with, and the bridge should run on plain Python.
